@@ -44,6 +44,10 @@ if 'global_fft_max' not in st.session_state:
 # Initialize the trend frequency manual state for robust clicking updates
 if 'trend_freq_manual' not in st.session_state:
     st.session_state.trend_freq_manual = 1.0 
+if 'trend_width' not in st.session_state:
+    st.session_state.trend_width = 0.1         
+if 'trend_method' not in st.session_state:
+    st.session_state.trend_method = 'Maximum'  
 
 # --- HELPER FUNCTIONS ---
 def select_multiple_files():
@@ -116,6 +120,40 @@ def get_continuous_colors(temps, cmap_name):
     plotly_cmap = cmap_map.get(cmap_lower, 'Magma')
     return pcolors.sample_colorscale(plotly_cmap, norm_temps)
 
+def robust_integrate(x, y):
+    """Safely computes the trapezoidal integral regardless of NumPy version."""
+    sort_idx = np.argsort(x)
+    xs = x[sort_idx]
+    ys = y[sort_idx]
+    return np.sum((xs[1:] - xs[:-1]) * (ys[1:] + ys[:-1]) / 2.0)
+
+def get_2d_projections(scan, value_to_plot, normalize_B=False):
+    """Calculates the 1D projections of the 2D FFT by summing across the axes.
+       Strictly considers only positive probe frequencies (ν_t >= 0) to avoid redundancy."""
+    z_comp = scan.ft_data.copy()
+    if normalize_B:
+        B_mapped = get_mapped_B_fft(scan)
+        z_comp = z_comp / B_mapped[np.newaxis, :]
+
+    if value_to_plot == 'Amplitude': z_2d = np.abs(z_comp)
+    elif value_to_plot == 'Real': z_2d = np.real(z_comp)
+    elif value_to_plot == 'Imaginary': z_2d = np.imag(z_comp)
+    elif value_to_plot == 'Phase': z_2d = np.angle(z_comp)
+    
+    # 1. Mask for positive probe frequencies (t-axis is axis 1)
+    pos_t_mask = scan.freq_t >= 0
+    freq_t_pos = scan.freq_t[pos_t_mask]
+    z_2d_pos = z_2d[:, pos_t_mask]
+    
+    # 2. Project onto Probe Freq (sum across all Excitation freqs, output length = len(freq_t_pos))
+    proj_probe = np.sum(z_2d_pos, axis=0) 
+    
+    # 3. Project onto Excitation Freq (sum strictly across POSITIVE Probe freqs, output length = len(freq_tau))
+    proj_exc = np.sum(z_2d_pos, axis=1)   
+    
+    return freq_t_pos, proj_probe, proj_exc
+
+
 # --- RENDERING FUNCTIONS ---
 def plotly_2x2_grid(scan, title):
     fig = make_subplots(rows=2, cols=2, subplot_titles=['AB', 'Nonlinear', 'A', 'B'], 
@@ -141,13 +179,35 @@ def plotly_2x2_grid(scan, title):
     fig.update_yaxes(title_text="Excitation delay τ (ps)", col=1)
     return fig
 
+def get_mapped_B_fft(scan):
+    """
+    Maps the 1D positive-frequency B pulse FFT onto the full double-sided 
+    probe frequency axis of the 2D FFT so they can be broadcast divided.
+    """
+    freq_B = scan.ft_1d_df['freq'].values
+    B_complex = scan.fft_B_avg
+    
+    # Interpolate real and imaginary parts using absolute frequency
+    interp_r = np.interp(np.abs(scan.freq_t), freq_B, np.real(B_complex))
+    interp_i = np.interp(np.abs(scan.freq_t), freq_B, np.imag(B_complex))
+    
+    # Restore conjugate symmetry for negative frequencies
+    sign_f = np.sign(scan.freq_t)
+    sign_f[sign_f == 0] = 1 # Keep f=0 positive
+    
+    return interp_r + 1j * (interp_i * sign_f)
+
 def get_spectrum_traces(data_arr, fft_arr, color, label):
     tr_time = go.Scatter(x=data_arr[0], y=data_arr[1], name=label, line=dict(color=color))
     tr_spec = go.Scatter(x=fft_arr[0], y=fft_arr[1], name=label, line=dict(color=color), showlegend=False)
     return tr_time, tr_spec
 
-def get_2d_plot_data(scan, value_to_plot, log_scale, vmin):
+def get_2d_plot_data(scan, value_to_plot, log_scale, vmin, normalize_B=False):
     z_comp = scan.ft_data
+    if normalize_B:
+        B_mapped = get_mapped_B_fft(scan)
+        z_comp = z_comp / B_mapped[np.newaxis, :]
+
     if value_to_plot == 'Amplitude': z_2d = np.abs(z_comp)
     elif value_to_plot == 'Real': z_2d = np.real(z_comp)
     elif value_to_plot == 'Imaginary': z_2d = np.imag(z_comp)
@@ -157,8 +217,11 @@ def get_2d_plot_data(scan, value_to_plot, log_scale, vmin):
         z_2d = np.log10(np.where(np.abs(z_2d) > 0, np.abs(z_2d), 1e-10))
     return z_2d
 
-def get_tf_plot_data(scan, value_to_plot, log_scale):
+def get_tf_plot_data(scan, value_to_plot, log_scale, normalize_B=False):
     z_comp = scan.ft_1d_df.drop(columns='freq').values.T
+    if normalize_B:
+        z_comp = z_comp / scan.fft_B_avg[np.newaxis, :]  
+
     if value_to_plot == 'Amplitude': z_tf = np.abs(z_comp)
     elif value_to_plot == 'Real': z_tf = np.real(z_comp)
     elif value_to_plot == 'Imaginary': z_tf = np.imag(z_comp)
@@ -170,9 +233,14 @@ def get_tf_plot_data(scan, value_to_plot, log_scale):
 
 
 
-def get_cross_section(scan, line_def, x_axis_type, y_axis_type):
-    interp_r = RegularGridInterpolator((scan.freq_tau, scan.freq_t), np.real(scan.ft_data), bounds_error=False, fill_value=np.nan)
-    interp_i = RegularGridInterpolator((scan.freq_tau, scan.freq_t), np.imag(scan.ft_data), bounds_error=False, fill_value=np.nan)
+def get_cross_section(scan, line_def, x_axis_type, y_axis_type, normalize_B=False):
+    z_comp = scan.ft_data.copy()
+    if normalize_B:
+        B_mapped = get_mapped_B_fft(scan)
+        z_comp = z_comp / B_mapped[np.newaxis, :]
+
+    interp_r = RegularGridInterpolator((scan.freq_tau, scan.freq_t), np.real(z_comp), bounds_error=False, fill_value=np.nan)
+    interp_i = RegularGridInterpolator((scan.freq_tau, scan.freq_t), np.imag(z_comp), bounds_error=False, fill_value=np.nan)
     
     t_min, t_max = 0.0, min(10.0, scan.freq_t.max())
     tau_min, tau_max = scan.freq_tau.min(), scan.freq_tau.max()
@@ -279,6 +347,10 @@ with tab1:
                                 pad_p2 = int(max(1, np.log2(cfg['fft2d_Nt'])))
                                 scan.ft_1d_df, _ = do_fft_all_taus(scan.windowed, window=None, min_time=-np.inf, max_time=np.inf, pad_power2=pad_p2)
                                 
+                                # Reference B FFT
+                                fft_B_win_df, _ = do_fft_all_taus(scan.B, window=t_win, min_time=cfg['win_min_time'], max_time=cfg['win_max_time'], pad_power2=pad_p2)
+                                scan.fft_B_avg = fft_B_win_df.drop(columns='freq').values.mean(axis=1) # 1D complex array
+                                
                                 temp_dict[T] = scan
                             except Exception as e:
                                 st.error(f"Error processing {b_name}: {e}")
@@ -314,7 +386,7 @@ with tab2:
     else:
         st.header("Individual Scan Viewer")
         
-        c_temp, c_plotval, c_cmap, c_log = st.columns([2, 1.5, 1.5, 1])
+        c_temp, c_plotval, c_cmap, c_log, c_norm = st.columns([2, 1.5, 1.5, 0.8, 1.2])
         t_idx = st.session_state.sorted_temps.index(st.session_state.get('tab2_temp', st.session_state.sorted_temps[0]))
         selected_temp = c_temp.select_slider("Select Temperature (K):", options=st.session_state.sorted_temps, value=st.session_state.sorted_temps[t_idx], key='tab2_temp')
         val_to_plot = c_plotval.selectbox("Plot Value", options=['Amplitude', 'Real', 'Imaginary', 'Phase'], key="tab2_vtoplot")
@@ -323,6 +395,7 @@ with tab2:
         default_cmap = 'bwr' if val_to_plot in ['Real', 'Imaginary'] else 'icefire' if val_to_plot == 'Phase' else 'magma'
         cmap_2d = c_cmap.selectbox("Colormap", options=cmap_opts, index=cmap_opts.index(default_cmap), key="tab2_cmap")
         log_scale = c_log.checkbox("Log Scale", value=False, key="tab2_log")
+        norm_B_t2 = c_norm.checkbox("Normalize by B", value=False, key="tab2_norm")
         
         st.divider()
         scan = st.session_state.temp_scans[selected_temp]
@@ -333,11 +406,11 @@ with tab2:
         min_tt_time = c_xtime.number_input("Min Probe Freq (ps)", value=float(st.session_state.config_loaded['win_min_time']), step=0.5, key="tab2_mint")
         max_tt_time = c_ytime.number_input("Max Probe time (ps)", value=float(st.session_state.config_loaded['win_max_time']), step=0.5, key="tab2_maxt")
 
-        z_2d = get_2d_plot_data(scan, val_to_plot, log_scale, 0)
+        z_2d = get_2d_plot_data(scan, val_to_plot, log_scale, 0, normalize_B=norm_B_t2)
         max_2d = float(np.nanmax(np.abs(z_2d))) if not np.isnan(np.nanmax(z_2d)) else 1.0
         min_2d_def = -max_2d if (val_to_plot in['Real', 'Imaginary', 'Phase'] and not log_scale) else float(np.nanmin(z_2d))
         
-        z_tf = get_tf_plot_data(scan, val_to_plot, log_scale)
+        z_tf = get_tf_plot_data(scan, val_to_plot, log_scale, normalize_B=norm_B_t2)
         max_tf = float(np.nanmax(np.abs(z_tf))) if not np.isnan(np.nanmax(z_tf)) else 1.0
         min_tf_def = -max_tf if (val_to_plot in['Real', 'Imaginary', 'Phase'] and not log_scale) else float(np.nanmin(z_tf))
 
@@ -354,8 +427,13 @@ with tab2:
             fig2d = go.Figure(data=go.Heatmap(z=z_2d, x=scan.freq_t, y=scan.freq_tau, colorscale=get_plotly_cmap(cmap_2d), zmin=v2_min, zmax=v2_max))
             
             # ADD DASHED WHITE LINE AT Y=0
-            fig2d.add_hline(y=0, line_dash="dash", line_color="white", line_width=1.5)
+            line_kws = dict(color='white', dash='dash', width=1.5)
+            fig2d.add_hline(y=0, line=line_kws)
+            fig2d.add_trace(go.Scatter(x=[0, 10], y=[0, 10], mode='lines', line=line_kws, hoverinfo='skip', showlegend=False))
+            fig2d.add_trace(go.Scatter(x=[0, 10], y=[0, -10], mode='lines', line=line_kws, hoverinfo='skip', showlegend=False))
+            fig2d.add_trace(go.Scatter(x=[0, 10], y=[0, 20], mode='lines', line=line_kws, hoverinfo='skip', showlegend=False))
             
+
             fig2d.update_layout(title=f"2D Frequency-Frequency Map ({selected_temp} K)", xaxis_title="Probe frequency ν_t (THz)", yaxis_title="Excitation frequency ν_τ (THz)", height=500, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
             fig2d.update_xaxes(range=[0, max_p_freq]); fig2d.update_yaxes(range=[-max_e_freq, max_e_freq])
             st.plotly_chart(fig2d, width="stretch")
@@ -410,6 +488,36 @@ with tab2:
         fig_1d.update_layout(height=450, hovermode="x unified", template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
         st.plotly_chart(fig_1d, width="stretch")
 
+        # --- 2D FFT Projections ---
+        st.divider()
+        st.subheader("2D FFT Projections")
+        freq_t_pos, proj_probe, proj_exc = get_2d_projections(scan, val_to_plot, normalize_B=norm_B_t2)
+        
+        # Apply log scaling if requested
+        if log_scale and val_to_plot != 'Phase':
+            proj_probe = np.log10(np.where(np.abs(proj_probe) > 0, np.abs(proj_probe), 1e-10))
+            proj_exc = np.log10(np.where(np.abs(proj_exc) > 0, np.abs(proj_exc), 1e-10))
+            
+        fig_proj = make_subplots(rows=1, cols=2, subplot_titles=[
+            f"Probe Freq Projection (T = {selected_temp} K)", 
+            f"Excitation Freq Projection (T = {selected_temp} K)"
+        ])
+        
+        # Use freq_t_pos for the X-axis here!
+        fig_proj.add_trace(go.Scatter(x=freq_t_pos, y=proj_probe, name='Probe Proj', line=dict(color='purple')), row=1, col=1)
+        fig_proj.add_trace(go.Scatter(x=scan.freq_tau, y=proj_exc, name='Excitation Proj', line=dict(color='green')), row=1, col=2)
+        
+        fig_proj.update_xaxes(title_text="Probe Frequency ν_t (THz)", range=[0, max_p_freq], row=1, col=1)
+        fig_proj.update_xaxes(title_text="Excitation Frequency ν_τ (THz)", range=[-max_e_freq, max_e_freq], row=1, col=2)
+        
+        y_lbl_proj = f"Summed {val_to_plot}" + (" (log)" if log_scale else "")
+        fig_proj.update_yaxes(title_text=y_lbl_proj, row=1, col=1)
+        fig_proj.update_yaxes(title_text=y_lbl_proj, row=1, col=2)
+        
+        fig_proj.update_layout(height=400, hovermode="x unified", template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
+        st.plotly_chart(fig_proj, width="stretch")
+
+
 # ==========================================
 # TAB 3: Temperature Overlays
 # ==========================================
@@ -420,11 +528,12 @@ with tab3:
         st.header("Temperature Dependency Overlays")
         
         st.subheader("Global Plotting Parameters")
-        c_p1, c_p2 = st.columns(2)
+        c_p1, c_p2, c_p3 = st.columns([2, 1, 1])
         overlay_cmap = c_p1.selectbox("Overlay Colormap (Maps T_min to T_max)", 
                                       options=['magma', 'thermal', 'cividis', 'hot', 'solar', 'sunset', 'agsunset'], index=0)
         temp_colors = get_continuous_colors(st.session_state.sorted_temps, overlay_cmap)
         tab3_max_freq = c_p2.number_input("Maximum Frequency Axis (THz)", value=4.0, step=0.5, key="tab3_max_freq")
+        norm_B_t3 = c_p3.checkbox("Normalize Maps by B", value=False, key="tab3_norm")
         
         st.divider()
         st.subheader("1D Spectra Overlay")
@@ -486,7 +595,7 @@ with tab3:
             line_def = {'m': m, 'b': b, 'is_vertical': is_vert, 'x_val': x_val}
 
             st.markdown("<br>**Extract Trend**", unsafe_allow_html=True)
-            st.caption("Click directly on any point in the plot to extract its trend!")
+            st.caption("Click any point on the lines to extract its trend automatically!")
             
             st.session_state.trend_freq_manual = st.number_input(
                 "Target Frequency (THz)", 
@@ -494,6 +603,17 @@ with tab3:
                 step=0.1, 
                 key="trend_freq_manual_ui"
             )
+            
+            st.session_state.trend_width = st.number_input(
+                "Width (THz)", 
+                value=st.session_state.trend_width, 
+                step=0.1
+            )
+            
+            st.session_state.trend_method = st.selectbox(
+                "Extraction Method", ['Center Value', 'Maximum', 'Minimum', 'Integral']
+            )
+
 
         with col_cs_plot:
             fig_ov_cs = go.Figure()
@@ -502,22 +622,43 @@ with tab3:
             trend_y =[]
             colors_for_trend =[]
             
+            # --- ADD REGION VARIABLES ---
+            f_target = st.session_state.trend_freq_manual
+            f_width = st.session_state.trend_width
+            method = st.session_state.trend_method
+            f_min = f_target - f_width / 2.0
+            f_max = f_target + f_width / 2.0
+            
             for i, T in enumerate(st.session_state.sorted_temps):
                 sc = st.session_state.temp_scans[T]
-                x_arr, y_arr, x_lbl = get_cross_section(sc, line_def, cs_x_axis, cs_y_axis)
+                x_arr, y_arr, x_lbl = get_cross_section(sc, line_def, cs_x_axis, cs_y_axis, normalize_B=norm_B_t3)
                 
                 if x_arr is not None:
                     fig_ov_cs.add_trace(go.Scatter(
                         x=x_arr, y=y_arr, name=f"{T} K", 
-                        mode='lines+markers', # Required so clicks register perfectly
-                        marker=dict(size=3, color=temp_colors[i], opacity=0.01), # Highly transparent markers for selection
+                        mode='lines+markers', 
+                        marker=dict(size=3, color=temp_colors[i], opacity=0.01), 
                         line=dict(color=temp_colors[i], width=2),
                         hovertemplate=f"<b>{T} K</b> | Val: %{{y:.4f}}<br>Freq: %{{x:.3f}} THz<extra></extra>"
                     ))
                     
-                    idx = np.argmin(np.abs(x_arr - st.session_state.trend_freq_manual))
+                    # --- NEW EXTRACTION LOGIC ---
+                    mask = (x_arr >= f_min) & (x_arr <= f_max)
+                    if not np.any(mask) or method == 'Center Value':
+                        idx = np.argmin(np.abs(x_arr - f_target))
+                        extracted_val = y_arr[idx]
+                    else:
+                        x_sub = x_arr[mask]
+                        y_sub = y_arr[mask]
+                        if method == 'Maximum':
+                            extracted_val = np.max(y_sub)
+                        elif method == 'Minimum':
+                            extracted_val = np.min(y_sub)
+                        elif method == 'Integral':
+                            extracted_val = robust_integrate(x_sub, y_sub)
+                    
                     trend_x.append(T)
-                    trend_y.append(y_arr[idx])
+                    trend_y.append(extracted_val)
                     colors_for_trend.append(temp_colors[i])
             
             if not fig_ov_cs.data:
@@ -529,8 +670,14 @@ with tab3:
                 else:
                     fig_ov_cs.update_xaxes(range=[-tab3_max_freq, tab3_max_freq])
 
-                fig_ov_cs.update_xaxes(showspikes=True, spikemode="toaxis", spikecolor="black", spikethickness=1)
+                fig_ov_cs.update_xaxes(showgrid=True, gridcolor='lightgray', showspikes=True, spikemode="toaxis", spikecolor="black", spikethickness=1)
                 
+                # --- ADD YELLOW RECTANGLE HERE ---
+                fig_ov_cs.add_vrect(
+                    x0=f_min, x1=f_max,
+                    fillcolor="yellow", opacity=0.3,
+                    layer="below", line_width=0,
+                )
                 # hovermode='closest' correctly isolates single traces
                 fig_ov_cs.update_layout(
                     xaxis_title=x_lbl, yaxis_title=f"{cs_y_axis} (a.u.)", 
@@ -554,19 +701,63 @@ with tab3:
                         st.session_state.trend_freq_manual = clicked_x
                         st.rerun()
 
-            # --- TREND VS TEMPERATURE PLOT ---
+                # --- TREND VS TEMPERATURE PLOT ---
             if trend_x:
                 fig_trend = go.Figure()
                 fig_trend.add_trace(go.Scatter(
                     x=trend_x, y=trend_y, mode='lines+markers', 
                     line=dict(color='gray', dash='dash'),
                     marker=dict(size=12, color=colors_for_trend, line=dict(width=1, color='black')),
-                    name=f"Value at {st.session_state.trend_freq_manual:.2f} THz"
+                    name=f"{method} at {f_target:.2f} THz"  # <-- Updated to show method
                 ))
                 fig_trend.update_layout(
-                    title=f"Temperature Dependency (at {st.session_state.trend_freq_manual:.2f} THz)", 
+                    title=f"Temperature Dependency ({method} at {f_target:.2f} THz)", # <-- Updated to show method
                     xaxis_title="Temperature (K)", 
                     yaxis_title=f"{cs_y_axis} (a.u.)", 
                     height=350, template="plotly_white", margin=dict(l=0, r=0, t=40, b=0)
                 )
                 st.plotly_chart(fig_trend, width="stretch")
+
+        # --- 2D FFT PROJECTIONS OVERLAY ---
+        st.divider()
+        st.subheader("2D FFT Projections Overlay")
+        col_prj_ctrl, col_prj_plot = st.columns([1.5, 3])
+        
+        with col_prj_ctrl:
+            prj_axis = st.selectbox("Projection Axis",["Probe Frequency (ν_t)", "Excitation Frequency (ν_τ)"], key="ov_prj_axis")
+            prj_val = st.selectbox("Plot Value",["Amplitude", "Real", "Imaginary", "Phase"], key="ov_prj_val")
+            prj_log = st.checkbox("Log Scale Y-Axis", value=False, key="ov_prj_log")
+
+        with col_prj_plot:
+            fig_ov_prj = go.Figure()
+            
+            for i, T in enumerate(st.session_state.sorted_temps):
+                sc = st.session_state.temp_scans[T]
+                freq_t_pos, proj_probe, proj_exc = get_2d_projections(sc, prj_val, normalize_B=norm_B_t3)
+                
+                # Format axes and data depending on the chosen projection direction
+                if prj_axis == "Probe Frequency (ν_t)":
+                    x_arr = freq_t_pos # Use the filtered positive array!
+                    y_arr = proj_probe
+                    x_lbl = "Probe Frequency ν_t (THz)"
+                    x_range = [0, tab3_max_freq]
+                else:
+                    x_arr = sc.freq_tau
+                    y_arr = proj_exc
+                    x_lbl = "Excitation Frequency ν_τ (THz)"
+                    x_range =[-tab3_max_freq, tab3_max_freq]
+                    
+                if prj_log and prj_val != 'Phase':
+                    y_arr = np.log10(np.where(np.abs(y_arr) > 0, np.abs(y_arr), 1e-10))
+                    
+                fig_ov_prj.add_trace(go.Scatter(
+                    x=x_arr, y=y_arr, name=f"{T} K", 
+                    mode='lines',
+                    line=dict(color=temp_colors[i], width=2),
+                    hovertemplate=f"<b>{T} K</b> | Val: %{{y:.4f}}<br>Freq: %{{x:.3f}} THz<extra></extra>"
+                ))
+                
+            fig_ov_prj.update_xaxes(range=x_range, showgrid=True, gridcolor='lightgray', showspikes=True, spikemode="toaxis", spikecolor="black", spikethickness=1)
+            y_lbl_prj = f"Summed {prj_val}" + (" (log)" if prj_log else "")
+            fig_ov_prj.update_layout(xaxis_title=x_lbl, yaxis_title=y_lbl_prj, height=450, template="plotly_white", hovermode="closest", margin=dict(l=0, r=0, t=10, b=0))
+            st.plotly_chart(fig_ov_prj, width="stretch")

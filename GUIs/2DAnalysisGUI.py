@@ -349,7 +349,9 @@ def plotly_cross_sections(scan, cs_lines, x_axis_type, y_axis_type):
             
         fig.add_trace(go.Scatter(x=x_vals, y=y_vals, name=line['name'], line=dict(color=line['color'], width=2)))
         
-    fig.update_layout(title=f"1D Cross Sections ({y_axis_type})", xaxis_title=x_label, yaxis_title=f"{y_axis_type} (a.u.)", height=450, template="plotly_white", hovermode="x unified", margin=dict(l=0, r=0, t=40, b=0))
+    fig.update_xaxes(showgrid=True, gridcolor='lightgray', gridwidth=1)
+    fig.update_layout(title=f"1D Cross Sections ({y_axis_type})", xaxis_title=x_label, yaxis_title=f"{y_axis_type} (a.u.)", height=450, template="plotly_white", 
+                      hovermode="x unified", margin=dict(l=0, r=0, t=40, b=0))
     return fig
 
 # --- LAYOUT: TABS ---
