@@ -127,31 +127,6 @@ def robust_integrate(x, y):
     ys = y[sort_idx]
     return np.sum((xs[1:] - xs[:-1]) * (ys[1:] + ys[:-1]) / 2.0)
 
-def get_2d_projections(scan, value_to_plot, normalize_B=False):
-    """Calculates the 1D projections of the 2D FFT by summing across the axes.
-       Strictly considers only positive probe frequencies (ν_t >= 0) to avoid redundancy."""
-    z_comp = scan.ft_data.copy()
-    if normalize_B:
-        B_mapped = get_mapped_B_fft(scan)
-        z_comp = z_comp / B_mapped[np.newaxis, :]
-
-    if value_to_plot == 'Amplitude': z_2d = np.abs(z_comp)
-    elif value_to_plot == 'Real': z_2d = np.real(z_comp)
-    elif value_to_plot == 'Imaginary': z_2d = np.imag(z_comp)
-    elif value_to_plot == 'Phase': z_2d = np.angle(z_comp)
-    
-    # 1. Mask for positive probe frequencies (t-axis is axis 1)
-    pos_t_mask = scan.freq_t >= 0
-    freq_t_pos = scan.freq_t[pos_t_mask]
-    z_2d_pos = z_2d[:, pos_t_mask]
-    
-    # 2. Project onto Probe Freq (sum across all Excitation freqs, output length = len(freq_t_pos))
-    proj_probe = np.sum(z_2d_pos, axis=0) 
-    
-    # 3. Project onto Excitation Freq (sum strictly across POSITIVE Probe freqs, output length = len(freq_tau))
-    proj_exc = np.sum(z_2d_pos, axis=1)   
-    
-    return freq_t_pos, proj_probe, proj_exc
 
 
 # --- RENDERING FUNCTIONS ---
@@ -202,11 +177,16 @@ def get_spectrum_traces(data_arr, fft_arr, color, label):
     tr_spec = go.Scatter(x=fft_arr[0], y=fft_arr[1], name=label, line=dict(color=color), showlegend=False)
     return tr_time, tr_spec
 
-def get_2d_plot_data(scan, value_to_plot, log_scale, vmin, normalize_B=False):
+def get_2d_plot_data(scan, value_to_plot, log_scale, vmin, norm_method='None'):
     z_comp = scan.ft_data
-    if normalize_B:
+    if norm_method == 'B-pulse FFT':
         B_mapped = get_mapped_B_fft(scan)
-        z_comp = z_comp / B_mapped[np.newaxis, :]
+        B_conj = np.conj(B_mapped)[np.newaxis, :]
+        B_mag_sq = (np.abs(B_mapped)**2)[np.newaxis, :]
+        z_comp = (z_comp * B_conj) / B_mag_sq
+    elif norm_method == 'B-pulse Power':
+        scalar_norm = np.sum(np.abs(scan.fft_B_avg))
+        z_comp = z_comp / scalar_norm
 
     if value_to_plot == 'Amplitude': z_2d = np.abs(z_comp)
     elif value_to_plot == 'Real': z_2d = np.real(z_comp)
@@ -217,10 +197,16 @@ def get_2d_plot_data(scan, value_to_plot, log_scale, vmin, normalize_B=False):
         z_2d = np.log10(np.where(np.abs(z_2d) > 0, np.abs(z_2d), 1e-10))
     return z_2d
 
-def get_tf_plot_data(scan, value_to_plot, log_scale, normalize_B=False):
+def get_tf_plot_data(scan, value_to_plot, log_scale, norm_method='None'):
     z_comp = scan.ft_1d_df.drop(columns='freq').values.T
-    if normalize_B:
-        z_comp = z_comp / scan.fft_B_avg[np.newaxis, :]  
+    if norm_method == 'B-pulse FFT':
+        B_fft = scan.fft_B_avg
+        B_conj = np.conj(B_fft)[np.newaxis, :]
+        B_mag_sq = (np.abs(B_fft)**2)[np.newaxis, :]
+        z_comp = (z_comp * B_conj) / B_mag_sq
+    elif norm_method == 'B-pulse Power':
+        scalar_norm = np.sum(np.abs(scan.fft_B_avg))
+        z_comp = z_comp / scalar_norm
 
     if value_to_plot == 'Amplitude': z_tf = np.abs(z_comp)
     elif value_to_plot == 'Real': z_tf = np.real(z_comp)
@@ -233,11 +219,16 @@ def get_tf_plot_data(scan, value_to_plot, log_scale, normalize_B=False):
 
 
 
-def get_cross_section(scan, line_def, x_axis_type, y_axis_type, normalize_B=False):
+def get_cross_section(scan, line_def, x_axis_type, y_axis_type, norm_method='None'):
     z_comp = scan.ft_data.copy()
-    if normalize_B:
+    if norm_method == 'B-pulse FFT':
         B_mapped = get_mapped_B_fft(scan)
-        z_comp = z_comp / B_mapped[np.newaxis, :]
+        B_conj = np.conj(B_mapped)[np.newaxis, :]
+        B_mag_sq = (np.abs(B_mapped)**2)[np.newaxis, :]
+        z_comp = (z_comp * B_conj) / B_mag_sq
+    elif norm_method == 'B-pulse Power':
+        scalar_norm = np.sum(np.abs(scan.fft_B_avg))
+        z_comp = z_comp / scalar_norm
 
     interp_r = RegularGridInterpolator((scan.freq_tau, scan.freq_t), np.real(z_comp), bounds_error=False, fill_value=np.nan)
     interp_i = RegularGridInterpolator((scan.freq_tau, scan.freq_t), np.imag(z_comp), bounds_error=False, fill_value=np.nan)
@@ -271,6 +262,36 @@ def get_cross_section(scan, line_def, x_axis_type, y_axis_type, normalize_B=Fals
         return vt_arr, y_vals, "Probe Frequency ν_t (THz)"
     return vtau_arr, y_vals, "Excitation Frequency ν_τ (THz)"
 
+def get_2d_projections(scan, value_to_plot, norm_method='None'):
+    """Calculates the 1D projections of the 2D FFT by summing across the axes.
+       Strictly considers only positive probe frequencies (ν_t >= 0) to avoid redundancy."""
+    z_comp = scan.ft_data.copy()
+    if norm_method == 'B-pulse FFT':
+        B_mapped = get_mapped_B_fft(scan)
+        B_conj = np.conj(B_mapped)[np.newaxis, :]
+        B_mag_sq = (np.abs(B_mapped)**2)[np.newaxis, :]
+        z_comp = (z_comp * B_conj) / B_mag_sq
+    elif norm_method == 'B-pulse Power':
+        scalar_norm = np.sum(np.abs(scan.fft_B_avg))
+        z_comp = z_comp / scalar_norm
+
+    if value_to_plot == 'Amplitude': z_2d = np.abs(z_comp)
+    elif value_to_plot == 'Real': z_2d = np.real(z_comp)
+    elif value_to_plot == 'Imaginary': z_2d = np.imag(z_comp)
+    elif value_to_plot == 'Phase': z_2d = np.angle(z_comp)
+    
+    # 1. Mask for positive probe frequencies (t-axis is axis 1)
+    pos_t_mask = scan.freq_t >= 0
+    freq_t_pos = scan.freq_t[pos_t_mask]
+    z_2d_pos = z_2d[:, pos_t_mask]
+    
+    # 2. Project onto Probe Freq (sum across all Excitation freqs, output length = len(freq_t_pos))
+    proj_probe = np.sum(z_2d_pos, axis=0) 
+    
+    # 3. Project onto Excitation Freq (sum strictly across POSITIVE Probe freqs, output length = len(freq_tau))
+    proj_exc = np.sum(z_2d_pos, axis=1)   
+    
+    return freq_t_pos, proj_probe, proj_exc
 
 # --- LAYOUT: TABS ---
 tab1, tab2, tab3 = st.tabs(["1. Import & Raw Data", "2. Individual Temperature Viewer", "3. Temperature Overlays"])
@@ -327,7 +348,9 @@ with tab1:
                                 # 1D FFTs
                                 scan.fft_A, _ = do_fft_all_taus(scan.A, window=cfg['fft_window_type'], min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
                                 scan.fft_B, _ = do_fft_all_taus(scan.B, window=cfg['fft_window_type'], min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
-                                
+                                scan.fft_AB, _ = do_fft_all_taus(scan.AB, window=cfg['fft_window_type'], min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
+                                scan.fft_NL, _ = do_fft_all_taus(scan.NL, window=cfg['fft_window_type'], min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
+
                                 # Track Global FFT Maximum for fixed amplitude mapping
                                 a_max = np.nanmax(np.abs(scan.fft_A.drop(columns='freq').values))
                                 b_max = np.nanmax(np.abs(scan.fft_B.drop(columns='freq').values))
@@ -395,7 +418,7 @@ with tab2:
         default_cmap = 'bwr' if val_to_plot in ['Real', 'Imaginary'] else 'icefire' if val_to_plot == 'Phase' else 'magma'
         cmap_2d = c_cmap.selectbox("Colormap", options=cmap_opts, index=cmap_opts.index(default_cmap), key="tab2_cmap")
         log_scale = c_log.checkbox("Log Scale", value=False, key="tab2_log")
-        norm_B_t2 = c_norm.checkbox("Normalize by B", value=False, key="tab2_norm")
+        norm_method_t2 = c_norm.selectbox("Normalization", options=['None', 'B-pulse FFT', 'B-pulse Power'], key="tab2_norm")
         
         st.divider()
         scan = st.session_state.temp_scans[selected_temp]
@@ -406,11 +429,11 @@ with tab2:
         min_tt_time = c_xtime.number_input("Min Probe Freq (ps)", value=float(st.session_state.config_loaded['win_min_time']), step=0.5, key="tab2_mint")
         max_tt_time = c_ytime.number_input("Max Probe time (ps)", value=float(st.session_state.config_loaded['win_max_time']), step=0.5, key="tab2_maxt")
 
-        z_2d = get_2d_plot_data(scan, val_to_plot, log_scale, 0, normalize_B=norm_B_t2)
+        z_2d = get_2d_plot_data(scan, val_to_plot, log_scale, 0, norm_method=norm_method_t2)
         max_2d = float(np.nanmax(np.abs(z_2d))) if not np.isnan(np.nanmax(z_2d)) else 1.0
         min_2d_def = -max_2d if (val_to_plot in['Real', 'Imaginary', 'Phase'] and not log_scale) else float(np.nanmin(z_2d))
         
-        z_tf = get_tf_plot_data(scan, val_to_plot, log_scale, normalize_B=norm_B_t2)
+        z_tf = get_tf_plot_data(scan, val_to_plot, log_scale, norm_method=norm_method_t2)
         max_tf = float(np.nanmax(np.abs(z_tf))) if not np.isnan(np.nanmax(z_tf)) else 1.0
         min_tf_def = -max_tf if (val_to_plot in['Real', 'Imaginary', 'Phase'] and not log_scale) else float(np.nanmin(z_tf))
 
@@ -491,7 +514,7 @@ with tab2:
         # --- 2D FFT Projections ---
         st.divider()
         st.subheader("2D FFT Projections")
-        freq_t_pos, proj_probe, proj_exc = get_2d_projections(scan, val_to_plot, normalize_B=norm_B_t2)
+        freq_t_pos, proj_probe, proj_exc = get_2d_projections(scan, val_to_plot, norm_method=norm_method_t2)
         
         # Apply log scaling if requested
         if log_scale and val_to_plot != 'Phase':
@@ -533,12 +556,12 @@ with tab3:
                                       options=['magma', 'thermal', 'cividis', 'hot', 'solar', 'sunset', 'agsunset'], index=0)
         temp_colors = get_continuous_colors(st.session_state.sorted_temps, overlay_cmap)
         tab3_max_freq = c_p2.number_input("Maximum Frequency Axis (THz)", value=4.0, step=0.5, key="tab3_max_freq")
-        norm_B_t3 = c_p3.checkbox("Normalize Maps by B", value=False, key="tab3_norm")
+        norm_method_t3 = c_p3.selectbox("Map Normalization", options=['None', 'B-pulse FFT', 'B-pulse Power'], key="tab3_norm")
         
         st.divider()
         st.subheader("1D Spectra Overlay")
         c_o1, c_o2, c_o3 = st.columns(3)
-        ov_ch = c_o1.selectbox("Channel to Plot", options=['A', 'B'], key="ov_ch")
+        ov_ch = c_o1.selectbox("Channel to Plot", options=['A', 'B', 'AB', 'NL'], key="ov_ch")
         
         ref_scan = st.session_state.temp_scans[st.session_state.sorted_temps[0]]
         ref_taus = ref_scan.A.columns[1:].astype(float)
@@ -549,7 +572,12 @@ with tab3:
         for i, T in enumerate(st.session_state.sorted_temps):
             sc = st.session_state.temp_scans[T]
             col_m =[c for c in sc.A.columns[1:] if abs(float(c) - ov_tau) < 1e-5][0]
-            fft_df = sc.fft_A if ov_ch == 'A' else sc.fft_B
+
+            if ov_ch == 'A': fft_df = sc.fft_A
+            elif ov_ch == 'B': fft_df = sc.fft_B
+            elif ov_ch == 'AB': fft_df = sc.fft_AB
+            elif ov_ch == 'NL': fft_df = sc.fft_NL
+
             fig_ov_1d.add_trace(go.Scatter(
                 x=fft_df['freq'], y=fft_df[col_m], name=f"{T} K", 
                 mode='lines',
@@ -631,7 +659,7 @@ with tab3:
             
             for i, T in enumerate(st.session_state.sorted_temps):
                 sc = st.session_state.temp_scans[T]
-                x_arr, y_arr, x_lbl = get_cross_section(sc, line_def, cs_x_axis, cs_y_axis, normalize_B=norm_B_t3)
+                x_arr, y_arr, x_lbl = get_cross_section(sc, line_def, cs_x_axis, cs_y_axis, norm_method=norm_method_t3)
                 
                 if x_arr is not None:
                     fig_ov_cs.add_trace(go.Scatter(
@@ -733,7 +761,7 @@ with tab3:
             
             for i, T in enumerate(st.session_state.sorted_temps):
                 sc = st.session_state.temp_scans[T]
-                freq_t_pos, proj_probe, proj_exc = get_2d_projections(sc, prj_val, normalize_B=norm_B_t3)
+                freq_t_pos, proj_probe, proj_exc = get_2d_projections(sc, prj_val, norm_method=norm_method_t3)
                 
                 # Format axes and data depending on the chosen projection direction
                 if prj_axis == "Probe Frequency (ν_t)":

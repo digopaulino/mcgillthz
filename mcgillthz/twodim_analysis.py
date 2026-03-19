@@ -441,8 +441,75 @@ def compute_2d_fft(df, window=('tukey', 0.1), t_min=-np.inf, t_max=np.inf,
 
 
 
+def apply_2d_gaussian_filter(scan, center_t, center_tau, fwhm_t, fwhm_tau):
+    """
+    Applies a 2D Gaussian window to a 2D Fourier transform and performs a 
+    reverse Fourier transform back into the time-delay domain.
+    
+    Parameters
+    ----------
+    scan : class
+        THzExp class containing information about 2D THz experiment.
+    center_t : float
+        Center frequency of the Gaussian window on the probe axis (THz).
+    center_tau : float
+        Center frequency of the Gaussian window on the excitation axis (THz).
+    fwhm_t : float
+        Full width at half maximum of the Gaussian on the probe axis (THz).
+    fwhm_tau : float
+        Full width at half maximum of the Gaussian on the excitation axis (THz).
+    symmetric : bool, optional
+        If True, creates a symmetric mirror filter at (-center_t, -center_tau). 
+        This is required to ensure the resulting inverse FFT is strictly real-valued. 
+        Default is True.
+        
+    Returns
+    -------
+    df_out : pandas.DataFrame
+        DataFrame containing the inverse Fourier transformed data.
+        Structured exactly like `scan.NL`, with a 'time' column and tau delays as headers.
+    """
+    ft_data = scan.ft_data
+    freq_t = scan.freq_t
+    freq_tau = scan.freq_tau
+    # Create 2D meshgrid for frequencies (Tau is axis 0, T is axis 1)
+    Freq_t, Freq_tau = np.meshgrid(freq_t, freq_tau)
+    
+    sigma_t, sigma_tau = fwhm_t / 2.3548200450309493, fwhm_tau / 2.3548200450309493
+   
+   # Makes Gaussian window and adds a symmetric one for negative frequencies to preserve real value in time-domain signal
+    G = np.exp(-0.5 * ((Freq_t - center_t)**2 / sigma_t**2 + (Freq_tau - center_tau)**2 / sigma_tau**2))
+    G += np.exp(-0.5 * ((Freq_t + center_t)**2 / sigma_t**2 + (Freq_tau + center_tau)**2 / sigma_tau**2)) 
+        
+    filtered_ft = ft_data * G
+    
+    # Perform the Inverse 2D FFT
+    # 1. ifftshift centers the zero-frequency component back to index 0 for ifft2
+    # 2. fftshift centers the resulting time-domain arrays (reversing the forward centering)
+    inv_data = np.fft.fftshift(np.fft.ifft2(np.fft.ifftshift(filtered_ft)))
+    inv_data_real = np.real(inv_data)
+    
+
+    # Retrieve the exact dimensions and padding offsets from the scan object
+    n_t = len(scan.windowed['time'])
+    n_tau = len(scan.windowed.columns) - 1
+    t0_idx = scan.t0_index
+    tau0_idx = scan.tau0_index
+    
+    p_tau_l = (len(freq_tau) // 2) - tau0_idx
+    p_t_l = (len(freq_t) // 2) - t0_idx
+    
+    # Slice off the padding to perfectly match original boundaries!
+    inv_data_cropped = inv_data_real[p_tau_l : p_tau_l + n_tau, p_t_l : p_t_l + n_t]
+    
+    df_out = pd.DataFrame(inv_data_cropped.T, columns=scan.windowed.columns[1:])
+    df_out.insert(0, 'time', scan.windowed['time'].values)
+    
+    return df_out
 
 
+
+# def normalize_FFT_by_ch(NL_df, B_df, )
 
 
 

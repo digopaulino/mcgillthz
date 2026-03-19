@@ -306,6 +306,36 @@ else:
                         st.error(f"Error updating dataset: {e}")
                 st.rerun()
         
+        # --- FORCE MANUAL CORRECTION ---
+        with st.expander("➕ Force Manual Correction", expanded=False):
+            st.markdown("Manually force a correction at a specific delay.")
+            c_man1, c_man2, c_man3, c_man4 = st.columns([1.5, 2, 1.5, 1])
+            
+            taus_list = data['scan_original'].A.columns[1:].astype(float)
+            
+            manual_tau = c_man1.selectbox("Delay τ (ps):", options=taus_list, key=f"manual_tau_{selected_base_path}")
+            
+            manual_how_str = c_man2.selectbox("Method:", options=["1 - Average Adjacent", "2 - Analytical Math"], key=f"manual_how_{selected_base_path}")
+            manual_how = int(manual_how_str.split(" -")[0])
+            
+            manual_type = c_man3.selectbox("Flip Type:", options=["both", "A", "B"], key=f"manual_type_{selected_base_path}", help="Determines the math for Type 2.")
+            
+            with c_man4:
+                st.markdown("<br>", unsafe_allow_html=True)
+                if st.button("Apply", width="stretch", key=f"force_btn_{selected_base_path}"):
+                    with st.spinner("Applying manual correction..."):
+                        tau_idx = list(taus_list).index(manual_tau)
+                        
+                        # Apply the chosen correction directly to the current corrected scan
+                        data['scan_corrected'].correct_flip(tau_idx, manual_type, how=manual_how)
+                        
+                        # Append to the flip tracking list so it displays in the UI text
+                        data['flips'].append({'tau_idx': tau_idx, 'type': manual_type, 'how': manual_how})
+                        data['status'] = f"⚠️ Manual Type {manual_how} ({manual_type}) correction applied at τ = {manual_tau} ps."
+                        
+                        st.session_state.datasets[selected_base_path] = data
+                    st.rerun()
+        
         st.divider()
         
         # 5. Compare Grids Side-by-Side
