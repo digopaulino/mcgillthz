@@ -83,6 +83,7 @@ if 'fft_ref_A' not in st.session_state: st.session_state.fft_ref_A = None
 if 'fft_ref_B' not in st.session_state: st.session_state.fft_ref_B = None
 
 if 'cs_lines' not in st.session_state: st.session_state.cs_lines =[]
+if 't7_cs_taus' not in st.session_state: st.session_state.t7_cs_taus =[]
 
 # --- HELPER FUNCTIONS ---
 def select_file(title="Select a 2D Data File"):
@@ -1000,7 +1001,7 @@ with tab6:
     if st.session_state.scan is None or getattr(st.session_state.scan, 'ft_data', None) is None:
         st.info("Please compute the 2D FFT in Tab 5 first.")
     else:
-        col_ctrl_cs, col_plot_cs = st.columns([1, 3])
+        col_ctrl_cs, col_plot_cs = st.columns([1, 4])
         
         with col_ctrl_cs:
             # --- NEW: Add the Color Picker widget ---
@@ -1092,23 +1093,17 @@ with tab6:
 # TAB 7: 2D Gaussian Filter
 # ==========================================
 with tab7:
+    if 't7_cs_taus' not in st.session_state: 
+        st.session_state.t7_cs_taus =[]
+
     st.header("7. 2D Gaussian Filter")
     if st.session_state.scan is None or getattr(st.session_state.scan, 'ft_data', None) is None:
         st.info("Please compute the 2D FFT in Tab 5 first.")
     else:
-        col_controls, col_plot = st.columns([1, 3])
+        col_controls, col_plot = st.columns([1, 5])
         
         with col_controls:
-            st.subheader("Filter Parameters")
-            st.session_state['gauss_center_t'] = st.number_input("Center Probe Freq (THz)", value=float(st.session_state['gauss_center_t']), step=0.1)
-            st.session_state['gauss_center_tau'] = st.number_input("Center Excitation Freq (THz)", value=float(st.session_state['gauss_center_tau']), step=0.1)
-            st.session_state['gauss_fwhm_t'] = st.number_input("FWHM Probe Freq (THz)", value=float(st.session_state['gauss_fwhm_t']), step=0.1)
-            st.session_state['gauss_fwhm_tau'] = st.number_input("FWHM Excitation Freq (THz)", value=float(st.session_state['gauss_fwhm_tau']), step=0.1)
-            
-            st.divider()
             st.subheader("Time-Freq FFT Parameters")
-            norm_tf_b = st.checkbox("Normalize TF Map by B-pulse", value=False, key="t7_norm_b")
-            
             t7_win_opts =['hann', 'hamming', 'tukey (alpha=0.5)', 'boxcar']
             w_idx = t7_win_opts.index(st.session_state['t7_fft_win']) if st.session_state['t7_fft_win'] in t7_win_opts else 0
             st.session_state['t7_fft_win'] = st.selectbox("Window", options=t7_win_opts, index=w_idx, key="t7_win_sel")
@@ -1118,10 +1113,53 @@ with tab7:
             st.session_state['t7_fft_pad'] = st.number_input("Padding (Power of 2)", value=int(st.session_state['t7_fft_pad']), step=1, key="t7_fft_pad_widget")
             
             st.divider()
+            st.subheader("Plot Settings")
             max_p_freq = st.number_input("Max Probe Freq (THz)", value=3.0, step=0.5, key="t7_x_max")
-            t7_vtoplot = st.selectbox("TF Map Plot Value", options=['Amplitude', 'Real', 'Imaginary'], key="t7_vtoplot")
+            norm_tf_b = st.checkbox("Normalize TF Map by B-pulse", value=False, key="t7_norm_b")
+            t7_vtoplot = st.selectbox("TF Map Plot Value", options=['Amplitude', 'Real', 'Imaginary', 'Phase'], key="t7_vtoplot")
+            
             compute_filter_btn = st.button("Apply Filter & Compute TF Map", type="primary", width="stretch")
             
+            st.divider()
+            st.subheader("Time-Freq Cross Sections")
+            if hasattr(st.session_state.scan, 'filtered_tf_df') and st.session_state.scan.filtered_tf_df is not None:
+                taus_t7 = st.session_state.scan.filtered_tf_df.columns[1:].astype(float)
+                tau_sel = st.select_slider("Select Delay τ (ps)", options=taus_t7, key="t7_cs_tau_sel")
+                
+                # Color Selection
+                color_map = {
+                    'Blue': '#1f77b4', 'Orange': '#ff7f0e', 'Green': '#2ca02c', 'Red': '#d62728', 
+                    'Purple': '#9467bd', 'Brown': '#8c564b', 'Pink': '#e377c2', 'Gray': '#7f7f7f', 
+                    'Black': 'black', 'White': 'white'
+                }
+                color_name = st.selectbox("Line Color", options=list(color_map.keys()), key="t7_cs_color")
+                
+                if st.button("➕ Add τ Slice", width="stretch", key="add_t7_cs"):
+                    # Check if tau is already added to avoid exact duplicates
+                    if not any(isinstance(d, dict) and abs(d['tau'] - tau_sel) < 1e-5 for d in st.session_state.t7_cs_taus):
+                        st.session_state.t7_cs_taus.append({'tau': tau_sel, 'color': color_map[color_name]})
+                        st.rerun()
+                
+                st.markdown("**Current Slices:**")
+                if not st.session_state.t7_cs_taus:
+                    st.write("No slices added.")
+                else:
+                    for i, item in enumerate(st.session_state.t7_cs_taus):
+                        # Fallback for old session state format
+                        if not isinstance(item, dict):
+                            item = {'tau': item, 'color': '#1f77b4'}
+                            st.session_state.t7_cs_taus[i] = item
+                            
+                        c_name, c_btn = st.columns([3, 1])
+                        c_color = item['color']
+                        t_val = item['tau']
+                        c_name.markdown(f"<span style='color:{c_color}; font-weight:bold;'>■</span> τ = {t_val} ps", unsafe_allow_html=True)
+                        if c_btn.button("X", key=f"rm_t7_cs_{i}"):
+                            st.session_state.t7_cs_taus.pop(i)
+                            st.rerun()
+            else:
+                st.info("Apply the filter to enable slicing.")
+
             st.markdown("<br>", unsafe_allow_html=True)
             if st.button("💾 Save Parameters to Config", width="stretch", key="t7_save"):
                 base_dir = os.path.dirname(st.session_state.base_name)
@@ -1136,6 +1174,15 @@ with tab7:
         
         with col_plot:
             scan = st.session_state.scan
+            
+            # --- MOVED FILTER PARAMETERS ---
+            st.markdown("**2D Gaussian Filter Parameters**")
+            c_f1, c_f2, c_f3, c_f4 = st.columns(4)
+            st.session_state['gauss_center_t'] = c_f1.number_input("Center Probe Freq (THz)", value=float(st.session_state['gauss_center_t']), step=0.1)
+            st.session_state['gauss_center_tau'] = c_f2.number_input("Center Excitation Freq (THz)", value=float(st.session_state['gauss_center_tau']), step=0.1)
+            st.session_state['gauss_fwhm_t'] = c_f3.number_input("FWHM Probe Freq (THz)", value=float(st.session_state['gauss_fwhm_t']), step=0.1)
+            st.session_state['gauss_fwhm_tau'] = c_f4.number_input("FWHM Excitation Freq (THz)", value=float(st.session_state['gauss_fwhm_tau']), step=0.1)
+            st.divider()
             
             if compute_filter_btn:
                 with st.spinner("Applying Gaussian Filter and Computing 1D FFT..."):
@@ -1189,7 +1236,7 @@ with tab7:
                                             log_scale=False, value_to_plot='Amplitude', plot_guidelines=False,
                                             x_max=max_p_freq, y_max=max_exc_freq_val)
                         
-                        # Draw Ellipse overlay (Now White)
+                        # Draw Ellipse overlay
                         ct = st.session_state['gauss_center_t']
                         ctau = st.session_state['gauss_center_tau']
                         fwhm_t = st.session_state['gauss_fwhm_t']
@@ -1201,7 +1248,6 @@ with tab7:
                 
                 # --- TOP RIGHT: Filtered 2D FFT Map ---
                 with c_top_right:
-                    # Dynamically calculate the filtered 2D FFT data to plot
                     Freq_t, Freq_tau = np.meshgrid(scan.freq_t, scan.freq_tau)
                     sigma_t = fwhm_t / 2.3548200450309493 if fwhm_t > 0 else 1e-10
                     sigma_tau = fwhm_tau / 2.3548200450309493 if fwhm_tau > 0 else 1e-10
@@ -1212,7 +1258,6 @@ with tab7:
                     
                     c_p1b_ctrl, c_p1b_plot = st.columns([1.5, 8.5])
                     with c_p1b_ctrl:
-                        # Duplicate inputs in disabled mode strictly to align UI heights perfectly
                         st.markdown("<br><br>", unsafe_allow_html=True)
                         st.number_input("vmax", value=vmax_2d, disabled=True, key="t7_vmax1b")
                         st.number_input("vmin", value=vmin_2d, disabled=True, key="t7_vmin1b")
@@ -1236,9 +1281,8 @@ with tab7:
                         st.markdown("<br><br>", unsafe_allow_html=True)
                         vmax_tt = st.number_input("vmax", value=tt_max, step=0.01, format="%.4f", key='t7_vmax2')
                     with c_p2_plot:
-                        # Pass -vmax_tt dynamically
                         fig_tt = plotly_2d_map_simple(filtered_tt, "Filtered Time-Time Map", vmin=-vmax_tt, vmax=vmax_tt)
-                        fig_tt.update_layout(height=450) # Same height as right column
+                        fig_tt.update_layout(height=450)
                         st.plotly_chart(fig_tt, width="stretch")
 
                 # --- BOTTOM RIGHT: Filtered Time-Freq Map ---
@@ -1249,20 +1293,21 @@ with tab7:
                         if norm_tf_b and hasattr(scan, 'fft_B_avg_t7'):
                             B_conj = np.conj(scan.fft_B_avg_t7)[np.newaxis, :]
                             B_mag_sq = (np.abs(scan.fft_B_avg_t7)**2)[np.newaxis, :]
-                            z_complex = (z_comp_1d * B_conj) / B_mag_sq
-                            tf_title = f'Filtered Time-Frequency Map (Normalized {t7_vtoplot})'
+                            z_complex = 2 * (z_comp_1d * B_conj) / B_mag_sq
+                            tf_title = f'Filtered Time-Freq Map (Normalized {t7_vtoplot})'
                         else:
                             z_complex = z_comp_1d
-                            tf_title = 'Filtered Time-Frequency Map (Amplitude)'
-                        
+                            tf_title = f'Filtered Time-Freq Map ({t7_vtoplot})'
+                            
                         if t7_vtoplot == 'Amplitude': z_1d = np.abs(z_complex)
                         elif t7_vtoplot == 'Real': z_1d = np.real(z_complex)
                         elif t7_vtoplot == 'Imaginary': z_1d = np.imag(z_complex)
-
-                        tf_cmap = 'bwr' if t7_vtoplot in['Real', 'Imaginary'] else 'jet'
-
+                        elif t7_vtoplot == 'Phase': z_1d = np.angle(z_complex)
+                        
+                        tf_cmap = 'bwr' if t7_vtoplot in ['Real', 'Imaginary'] else 'icefire' if t7_vtoplot == 'Phase' else 'jet'
+                            
                         max_1d = float(np.nanmax(np.abs(z_1d))) if not np.isnan(np.nanmax(z_1d)) else 1.0
-                        min_1d_def = -max_1d if norm_tf_b else 0.0
+                        min_1d_def = -max_1d if t7_vtoplot in ['Real', 'Imaginary'] else 0.0
 
                         c_p3_ctrl, c_p3_plot = st.columns([1.5, 8.5])
                         with c_p3_ctrl:
@@ -1270,7 +1315,6 @@ with tab7:
                             vmax_tf = st.number_input("vmax", value=max_1d, step=0.1, key=f"t7_vmax3_{norm_tf_b}_{t7_vtoplot}")
                             vmin_tf = st.number_input("vmin", value=min_1d_def, step=0.1, key=f"t7_vmin3_{norm_tf_b}_{t7_vtoplot}")
                         with c_p3_plot:
-                            # Feed the processed Z_1d array natively to plotly_time_freq_map via DataFrame replacement
                             temp_tf_df = scan.filtered_tf_df.copy()
                             cols = temp_tf_df.columns.drop('freq')
                             temp_tf_df[cols] = z_1d.T 
@@ -1280,7 +1324,42 @@ with tab7:
                                 colorscale=get_plotly_cmap(tf_cmap), zmin=vmin_tf, zmax=vmax_tf,
                                 hovertemplate="ν_t: %{x:.2f} THz<br>τ: %{y:.2f} ps<br>Value: %{z:.4f}<extra></extra>"
                             ))
+                            
+                            for item in st.session_state.t7_cs_taus:
+                                if isinstance(item, dict):
+                                    fig_tf.add_hline(y=item['tau'], line_dash="dash", line_color=item['color'], line_width=2)
+                            
                             fig_tf.update_layout(title=tf_title, xaxis_title="Probe frequency ν_t (THz)", yaxis_title="Excitation delay τ (ps)", height=450, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
                             fig_tf.update_xaxes(range=[0, max_p_freq])
-                            
                             st.plotly_chart(fig_tf, width="stretch")
+
+                # --- 1D TIME-FREQ CROSS SECTIONS ---
+                if hasattr(scan, 'filtered_tf_df') and scan.filtered_tf_df is not None:
+                    st.divider()
+                    st.markdown("**Filtered Time-Frequency Cross Sections (Constant τ)**")
+                    
+                    if st.session_state.t7_cs_taus:
+                        fig_t7_cs = go.Figure()
+                        freqs = temp_tf_df['freq'].values
+                        
+                        for item in st.session_state.t7_cs_taus:
+                            t_val = item['tau']
+                            c_color = item['color']
+                            col_match = [c for c in temp_tf_df.columns[1:] if abs(float(c) - t_val) < 1e-5][0]
+                            col_idx = list(temp_tf_df.columns[1:]).index(col_match)
+                            
+                            y_slice = z_1d[col_idx, :]
+                            fig_t7_cs.add_trace(go.Scatter(
+                                x=freqs, y=y_slice, mode='lines', name=f"τ = {t_val} ps", line=dict(color=c_color, width=2)
+                            ))
+                        
+                        y_axis_lbl = f"Normalized {t7_vtoplot} (a.u.)" if norm_tf_b else f"{t7_vtoplot} (a.u.)"
+                        fig_t7_cs.update_layout(
+                            xaxis_title="Probe frequency ν_t (THz)", yaxis_title=y_axis_lbl, 
+                            height=400, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0),
+                            hovermode="x unified"
+                        )
+                        fig_t7_cs.update_xaxes(range=[0, max_p_freq], showgrid=True, gridcolor='lightgray', showspikes=True, spikemode="toaxis", spikecolor="black", spikethickness=1)
+                        st.plotly_chart(fig_t7_cs, width="stretch")
+                    else:
+                        st.info("Add a τ slice from the left panel to display 1D cross sections here.")
