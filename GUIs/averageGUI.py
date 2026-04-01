@@ -175,7 +175,8 @@ if st.sidebar.button("📁 Browse and Load Data", type="primary", width="stretch
                     'scan_corrected': scan,
                     'flips': [],
                     'status': 'Loaded. Click "Auto-Detect & Correct" to process.',
-                    'is_saved': False
+                    'is_saved': False,
+                    'noisy': False
                 }
             except Exception as e:
                 st.sidebar.error(f"Failed to load {base_name_short}: {e}")
@@ -219,9 +220,10 @@ with tab_correction:
             if p not in st.session_state.datasets: return p
             data = st.session_state.datasets[p]
             b_name = os.path.basename(p)
+            noisy_tag = " ⚠️" if data.get('noisy', False) else ""
             if len(data['flips']) > 0:
-                return f"🔄 {b_name} ({len(data['flips'])} flips)"
-            return f"✅ {b_name}"
+                return f"🔄 {b_name} ({len(data['flips'])} flips){noisy_tag}"
+            return f"✅ {b_name}{noisy_tag}"
         
         if st.session_state.current_base_path not in st.session_state.dataset_list:
             st.session_state.current_base_path = st.session_state.dataset_list[0] if st.session_state.dataset_list else None
@@ -288,6 +290,15 @@ with tab_correction:
                         st.rerun()
             
             st.divider()
+            c_flag1, c_flag2 = st.columns([1, 4])
+            is_noisy = c_flag1.checkbox("Flag scan as noisy", value=data.get('noisy', False), key=f"noisy_{selected_base_path}")
+            if is_noisy != data.get('noisy', False):
+                st.session_state.datasets[selected_base_path]['noisy'] = is_noisy
+                st.rerun()
+            if is_noisy:
+                c_flag2.warning("This scan is flagged as noisy.")
+
+            st.divider()
             col_bef, col_aft = st.columns(2)
             with col_bef:
                 st.markdown(f"**Original Data**")
@@ -324,8 +335,10 @@ with tab_averaging:
                 selected_scans = []
                 for s in scans:
                     status = st.session_state.datasets[s]['status']
+                    is_noisy = st.session_state.datasets[s].get('noisy', False)
+                    noisy_tag = " ⚠️ [NOISY]" if is_noisy else ""
                     # Use a unique key for each checkbox
-                    if st.checkbox(f"`{os.path.basename(s)}`: {status}", value=True, key=f"check_{s}"):
+                    if st.checkbox(f"`{os.path.basename(s)}`: {status}{noisy_tag}", value=not is_noisy, key=f"check_{s}"):
                         selected_scans.append(s)
                 
                 if len(selected_scans) >= 1:
