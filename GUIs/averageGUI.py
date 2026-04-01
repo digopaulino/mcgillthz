@@ -248,7 +248,7 @@ with tab_correction:
             st.selectbox("Select Dataset", options=st.session_state.dataset_list, format_func=get_display_name, key='current_base_path', label_visibility="collapsed")
         with col_next: st.button("Next ➡️", on_click=go_next, width="stretch")
             
-            selected_base_path = st.session_state.current_base_path
+        selected_base_path = st.session_state.current_base_path
         if selected_base_path and selected_base_path in st.session_state.datasets:
             data = st.session_state.datasets[selected_base_path]
             is_cleared = data.get('cleared', False)
