@@ -130,16 +130,25 @@ def do_fft_all_taus(data_df, window='Hann', min_time=-np.inf, max_time=np.inf, i
     amp_df (pd.DataFrame): DataFrame containing the amplitude spectra of the signals.
     phase_df (pd.DataFrame): DataFrame containing the phase spectra of the signals.
     """
-    amp_df = pd.DataFrame()
-    phase_df = pd.DataFrame()
-    for i, time in enumerate(data_df.columns[1:]):
-        fft = do_fft(np.array([data_df.iloc[:,0], data_df[time]]), window=window, min_time=min_time, max_time=max_time, inverse=inverse, pad_power2=pad_power2)
+    amp_dict = {}
+    phase_dict = {}
+    freq_axis = None
 
-        amp_df.insert(i, time, fft[1], True)
-        phase_df.insert(i, time, fft[2], True)
+    for time_col in data_df.columns[1:]:
+        fft = do_fft(np.array([data_df.iloc[:,0], data_df[time_col]]), window=window, min_time=min_time, max_time=max_time, inverse=inverse, pad_power2=pad_power2)
+        
+        if freq_axis is None:
+            freq_axis = fft[0]
+            
+        amp_dict[time_col] = fft[1]
+        phase_dict[time_col] = fft[2]
     
-    amp_df.insert(0, 'freq', fft[0], True)
-    phase_df.insert(0, 'freq', fft[0], True)
+    amp_df = pd.DataFrame(amp_dict)
+    phase_df = pd.DataFrame(phase_dict)
+    
+    if freq_axis is not None:
+        amp_df.insert(0, 'freq', freq_axis)
+        phase_df.insert(0, 'freq', freq_axis)
 
     return amp_df, phase_df
 

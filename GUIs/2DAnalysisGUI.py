@@ -124,12 +124,11 @@ def add_cs_line(m, b, name, color, is_vertical=False, x_val=0.0):
         'is_vertical': is_vertical, 'x_val': x_val
     })
 
-def get_mapped_B_fft(scan):
-    """Maps 1D B pulse FFT onto the 2D full probe frequency axis."""
-    freq_B = scan.ft_1d_df['freq'].values
-    B_complex = scan.fft_B_avg
-    interp_r = np.interp(np.abs(scan.freq_t), freq_B, np.real(B_complex))
-    interp_i = np.interp(np.abs(scan.freq_t), freq_B, np.imag(B_complex))
+def get_mapped_1d_fft(scan, fft_1d_avg):
+    """Maps 1D pulse FFT onto the 2D full probe frequency axis."""
+    freq_1d = scan.ft_1d_df['freq'].values
+    interp_r = np.interp(np.abs(scan.freq_t), freq_1d, np.real(fft_1d_avg))
+    interp_i = np.interp(np.abs(scan.freq_t), freq_1d, np.imag(fft_1d_avg))
     sign_f = np.sign(scan.freq_t)
     sign_f[sign_f == 0] = 1 
     return interp_r + 1j * (interp_i * sign_f)
@@ -138,14 +137,20 @@ def get_2d_projections(scan, value_to_plot, norm_method='None'):
     """Calculates the 1D projections of the 2D FFT by summing across the axes.
        Strictly considers only positive probe frequencies (ν_t >= 0) to avoid redundancy."""
     z_comp = scan.ft_data.copy()
-    if norm_method == 'B-pulse FFT' and hasattr(scan, 'fft_B_avg'):
-        B_mapped = get_mapped_B_fft(scan)
-        B_conj = np.conj(B_mapped)[np.newaxis, :]
-        B_mag_sq = (np.abs(B_mapped)**2)[np.newaxis, :]
-        z_comp = (z_comp * B_conj) / B_mag_sq
-    elif norm_method == 'B-pulse Power' and hasattr(scan, 'fft_B_avg'):
-        scalar_norm = np.sum(np.abs(scan.fft_B_avg))
-        z_comp = z_comp / scalar_norm
+    
+    norm_ch = 'A' if 'A-pulse' in norm_method else 'B' if 'B-pulse' in norm_method else None
+    if norm_ch and 'FFT' in norm_method:
+        avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
+        if avg_fft is not None:
+            mapped = get_mapped_1d_fft(scan, avg_fft)
+            conj = np.conj(mapped)[np.newaxis, :]
+            mag_sq = (np.abs(mapped)**2)[np.newaxis, :]
+            z_comp = (z_comp * conj) / mag_sq
+    elif norm_ch and 'Power' in norm_method:
+        avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
+        if avg_fft is not None:
+            scalar_norm = np.sum(np.abs(avg_fft))
+            z_comp = z_comp / scalar_norm
         
     if value_to_plot == 'Amplitude': z_2d = np.abs(z_comp)
     elif value_to_plot == 'Real': z_2d = np.real(z_comp)
@@ -857,7 +862,7 @@ with tab5:
             default_idx = cmap_list.index(default_cmap)
             cmap_2d = st.selectbox("Colormap", options=cmap_list, index=default_idx, key="tab5_cmap")
             log_scale = st.checkbox("Log Scale", value=False, key="tab5_log")
-            norm_method_t5 = st.selectbox("Normalization", options=['None', 'B-pulse FFT', 'B-pulse Power'], key="tab5_norm")
+            norm_method_t5 = st.selectbox("Normalization", options=['None', 'B-pulse FFT', 'B-pulse Power', 'A-pulse FFT', 'A-pulse Power'], key="tab5_norm")
 
             st.markdown("<br>", unsafe_allow_html=True)
             if st.button("💾 Save Parameters to Config", width="stretch"):
@@ -883,29 +888,44 @@ with tab5:
                     pad_p2 = int(max(1, np.log2(st.session_state['fft2d_Nt'])))
                     fft_1d_df, _ = do_fft_all_taus(scan.windowed, window=None, min_time=-np.inf, max_time=np.inf, pad_power2=pad_p2)
                     scan.ft_1d_df = fft_1d_df
-                    # --- AVERAGE LINEAR B-PULSE FFT FOR NORMALIZATION ---
+                    # --- AVERAGE LINEAR A & B-PULSE FFT FOR NORMALIZATION ---
                     w_type = st.session_state['win_w_type']
                     t_win = (w_type, st.session_state['win_tukey_alpha']) if w_type == 'tukey' else w_type
+                    
                     fft_B_win_df, _ = do_fft_all_taus(
-                        scan.B, 
-                        window=t_win, 
+                        scan.B, window=t_win, 
                         min_time=st.session_state['win_min_time'], 
                         max_time=st.session_state['win_max_time'], 
                         pad_power2=pad_p2
                     )
                     scan.fft_B_avg = fft_B_win_df.drop(columns='freq').values.mean(axis=1) # 1D complex array
+                    
+                    fft_A_win_df, _ = do_fft_all_taus(
+                        scan.A, window=t_win, 
+                        min_time=st.session_state['win_min_time'], 
+                        max_time=st.session_state['win_max_time'], 
+                        pad_power2=pad_p2
+                    )
+                    scan.fft_A_avg = fft_A_win_df.drop(columns='freq').values.mean(axis=1)
+
                     st.session_state.scan = scan
             
             if hasattr(scan, 'ft_data') and scan.ft_data is not None:
                 z_comp = scan.ft_data
-                if norm_method_t5 == 'B-pulse FFT' and hasattr(scan, 'fft_B_avg'):
-                    B_mapped = get_mapped_B_fft(scan)
-                    B_conj = np.conj(B_mapped)[np.newaxis, :]
-                    B_mag_sq = (np.abs(B_mapped)**2)[np.newaxis, :]
-                    z_comp = (z_comp * B_conj) / B_mag_sq
-                elif norm_method_t5 == 'B-pulse Power' and hasattr(scan, 'fft_B_avg'):
-                    scalar_norm = np.sum(np.abs(scan.fft_B_avg))
-                    z_comp = z_comp / scalar_norm
+                
+                norm_ch = 'A' if 'A-pulse' in norm_method_t5 else 'B' if 'B-pulse' in norm_method_t5 else None
+                if norm_ch and 'FFT' in norm_method_t5:
+                    avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
+                    if avg_fft is not None:
+                        mapped = get_mapped_1d_fft(scan, avg_fft)
+                        conj = np.conj(mapped)[np.newaxis, :]
+                        mag_sq = (np.abs(mapped)**2)[np.newaxis, :]
+                        z_comp = (z_comp * conj) / mag_sq
+                elif norm_ch and 'Power' in norm_method_t5:
+                    avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
+                    if avg_fft is not None:
+                        scalar_norm = np.sum(np.abs(avg_fft))
+                        z_comp = z_comp / scalar_norm
 
                 if value_to_plot == 'Amplitude': z_2d = np.abs(z_comp)
                 elif value_to_plot == 'Real': z_2d = np.real(z_comp)
@@ -932,16 +952,21 @@ with tab5:
                 
                 if hasattr(scan, 'ft_1d_df') and scan.ft_1d_df is not None:
                     temp_df = scan.ft_1d_df.copy()
-                    if norm_method_t5 == 'B-pulse FFT' and hasattr(scan, 'fft_B_avg'):
-                        B_fft = scan.fft_B_avg
-                        B_conj = np.conj(B_fft)[:, np.newaxis]
-                        B_mag_sq = (np.abs(B_fft)**2)[:, np.newaxis]
-                        cols = temp_df.columns.drop('freq')
-                        temp_df[cols] = (temp_df[cols].values * B_conj) / B_mag_sq
-                    elif norm_method_t5 == 'B-pulse Power' and hasattr(scan, 'fft_B_avg'):
-                        scalar_norm = np.sum(np.abs(scan.fft_B_avg))
-                        cols = temp_df.columns.drop('freq')
-                        temp_df[cols] = temp_df[cols].values / scalar_norm
+                    
+                    norm_ch = 'A' if 'A-pulse' in norm_method_t5 else 'B' if 'B-pulse' in norm_method_t5 else None
+                    if norm_ch and 'FFT' in norm_method_t5:
+                        avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
+                        if avg_fft is not None:
+                            conj = np.conj(avg_fft)[:, np.newaxis]
+                            mag_sq = (np.abs(avg_fft)**2)[:, np.newaxis]
+                            cols = temp_df.columns.drop('freq')
+                            temp_df[cols] = (temp_df[cols].values * conj) / mag_sq
+                    elif norm_ch and 'Power' in norm_method_t5:
+                        avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
+                        if avg_fft is not None:
+                            scalar_norm = np.sum(np.abs(avg_fft))
+                            cols = temp_df.columns.drop('freq')
+                            temp_df[cols] = temp_df[cols].values / scalar_norm
 
                     z_comp_1d = temp_df.drop(columns='freq').values.T
 
@@ -1054,14 +1079,20 @@ with tab6:
             
             z_comp_cs = scan.ft_data
             norm_method_t6 = st.session_state.get('tab6_norm', 'None')
-            if norm_method_t6 == 'B-pulse FFT' and hasattr(scan, 'fft_B_avg'):
-                B_mapped = get_mapped_B_fft(scan)
-                B_conj = np.conj(B_mapped)[np.newaxis, :]
-                B_mag_sq = (np.abs(B_mapped)**2)[np.newaxis, :]
-                z_comp_cs = (z_comp_cs * B_conj) / B_mag_sq
-            elif norm_method_t6 == 'B-pulse Power' and hasattr(scan, 'fft_B_avg'):
-                scalar_norm = np.sum(np.abs(scan.fft_B_avg))
-                z_comp_cs = z_comp_cs / scalar_norm
+            
+            norm_ch = 'A' if 'A-pulse' in norm_method_t6 else 'B' if 'B-pulse' in norm_method_t6 else None
+            if norm_ch and 'FFT' in norm_method_t6:
+                avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
+                if avg_fft is not None:
+                    mapped = get_mapped_1d_fft(scan, avg_fft)
+                    conj = np.conj(mapped)[np.newaxis, :]
+                    mag_sq = (np.abs(mapped)**2)[np.newaxis, :]
+                    z_comp_cs = (z_comp_cs * conj) / mag_sq
+            elif norm_ch and 'Power' in norm_method_t6:
+                avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
+                if avg_fft is not None:
+                    scalar_norm = np.sum(np.abs(avg_fft))
+                    z_comp_cs = z_comp_cs / scalar_norm
 
             if cs_y_axis == 'Amplitude': z_cs = np.abs(z_comp_cs)
             elif cs_y_axis == 'Real': z_cs = np.real(z_comp_cs)
@@ -1074,7 +1105,7 @@ with tab6:
             c_p_map, c_s_map = st.columns([8.5, 1.5])
             with c_s_map:
                 cs_cmap = st.selectbox("Colormap", options=['jet', 'magma', 'viridis', 'cividis', 'inferno', 'blackbody', 'bwr', 'icefire'], index=0)
-                norm_method_t6 = st.selectbox("Normalization", options=['None', 'B-pulse FFT', 'B-pulse Power'], key="tab6_norm")
+                norm_method_t6 = st.selectbox("Normalization", options=['None', 'B-pulse FFT', 'B-pulse Power', 'A-pulse FFT', 'A-pulse Power'], key="tab6_norm")
                 cs_vmax = st.number_input("vmax", value=max_cs, step=0.1, key=f"t6_vmax_{cs_y_axis}")
                 cs_vmin = st.number_input("vmin", value=min_cs_def, step=0.1, key=f"t6_vmin_{cs_y_axis}")
             with c_p_map:
@@ -1115,7 +1146,7 @@ with tab7:
             st.divider()
             st.subheader("Plot Settings")
             max_p_freq = st.number_input("Max Probe Freq (THz)", value=3.0, step=0.5, key="t7_x_max")
-            norm_tf_b = st.checkbox("Normalize TF Map by B-pulse", value=False, key="t7_norm_b")
+            norm_tf_method = st.selectbox("Normalization", options=['None', 'B-pulse', 'A-pulse'], key="t7_norm_method")
             t7_vtoplot = st.selectbox("TF Map Plot Value", options=['Amplitude', 'Real', 'Imaginary', 'Phase'], key="t7_vtoplot")
             
             compute_filter_btn = st.button("Apply Filter & Compute TF Map", type="primary", width="stretch")
@@ -1205,7 +1236,10 @@ with tab7:
                     t7_1d_df = pd.concat([t7_1d_amp_df.iloc[:,0] ,t7_1d_amp_df.iloc[:,1:] * np.exp(-1J*t7_1d_phase_df.iloc[:,1:])  ], axis=1)
                     st.session_state.scan.filtered_tf_df = t7_1d_df
                     
-                    # --- RECALCULATE B-PULSE FFT TO MATCH TAB 7 PADDING ---
+                    # --- RECALCULATE A & B-PULSE FFT TO MATCH TAB 7 PADDING ---
+                    w_type_backend = ('tukey', 0.5) if st.session_state['t7_fft_win'] == 'tukey (alpha=0.5)' else st.session_state['t7_fft_win']
+                    pad_p2 = int(st.session_state['t7_fft_pad'])
+                    
                     fft_B_win_amp_df_t7, fft_B_win_phase_df_t7 = do_fft_all_taus(
                         scan.B, window=w_type_backend, 
                         min_time=st.session_state['t7_fft_min_t'], 
@@ -1214,6 +1248,15 @@ with tab7:
                     )
                     fft_B_win_df_t7 = pd.concat([fft_B_win_amp_df_t7.iloc[:,0] ,fft_B_win_amp_df_t7.iloc[:,1:] * np.exp(-1J*fft_B_win_phase_df_t7.iloc[:,1:])  ], axis=1)
                     st.session_state.scan.fft_B_avg_t7 = fft_B_win_df_t7.drop(columns='freq').values.mean(axis=1)
+
+                    fft_A_win_amp_df_t7, fft_A_win_phase_df_t7 = do_fft_all_taus(
+                        scan.A, window=w_type_backend, 
+                        min_time=st.session_state['t7_fft_min_t'], 
+                        max_time=st.session_state['t7_fft_max_t'], 
+                        pad_power2=pad_p2
+                    )
+                    fft_A_win_df_t7 = pd.concat([fft_A_win_amp_df_t7.iloc[:,0] ,fft_A_win_amp_df_t7.iloc[:,1:] * np.exp(-1J*fft_A_win_phase_df_t7.iloc[:,1:])  ], axis=1)
+                    st.session_state.scan.fft_A_avg_t7 = fft_A_win_df_t7.drop(columns='freq').values.mean(axis=1)
             
             if hasattr(scan, 'filtered_df') and scan.filtered_df is not None:
                 # Calculate Base 2D FFT Plot limits
@@ -1290,11 +1333,17 @@ with tab7:
                     if hasattr(scan, 'filtered_tf_df') and scan.filtered_tf_df is not None:
                         z_comp_1d = scan.filtered_tf_df.drop(columns='freq').values.T
                         
-                        if norm_tf_b and hasattr(scan, 'fft_B_avg_t7'):
-                            B_conj = np.conj(scan.fft_B_avg_t7)[np.newaxis, :]
-                            B_mag_sq = (np.abs(scan.fft_B_avg_t7)**2)[np.newaxis, :]
-                            z_complex = 2 * (z_comp_1d * B_conj) / B_mag_sq
-                            tf_title = f'Filtered Time-Freq Map (Normalized {t7_vtoplot})'
+                        norm_ch = 'A' if norm_tf_method == 'A-pulse' else 'B' if norm_tf_method == 'B-pulse' else None
+                        if norm_ch:
+                            avg_fft_t7 = getattr(scan, f'fft_{norm_ch}_avg_t7', None)
+                            if avg_fft_t7 is not None:
+                                conj = np.conj(avg_fft_t7)[np.newaxis, :]
+                                mag_sq = (np.abs(avg_fft_t7)**2)[np.newaxis, :]
+                                z_complex = 2 * (z_comp_1d * conj) / mag_sq
+                                tf_title = f'Filtered Time-Freq Map (Normalized {t7_vtoplot})'
+                            else:
+                                z_complex = z_comp_1d
+                                tf_title = f'Filtered Time-Freq Map ({t7_vtoplot})'
                         else:
                             z_complex = z_comp_1d
                             tf_title = f'Filtered Time-Freq Map ({t7_vtoplot})'
@@ -1312,8 +1361,8 @@ with tab7:
                         c_p3_ctrl, c_p3_plot = st.columns([1.5, 8.5])
                         with c_p3_ctrl:
                             st.markdown("<br><br>", unsafe_allow_html=True)
-                            vmax_tf = st.number_input("vmax", value=max_1d, step=0.1, key=f"t7_vmax3_{norm_tf_b}_{t7_vtoplot}")
-                            vmin_tf = st.number_input("vmin", value=min_1d_def, step=0.1, key=f"t7_vmin3_{norm_tf_b}_{t7_vtoplot}")
+                            vmax_tf = st.number_input("vmax", value=max_1d, step=0.1, key=f"t7_vmax3_{norm_tf_method}_{t7_vtoplot}")
+                            vmin_tf = st.number_input("vmin", value=min_1d_def, step=0.1, key=f"t7_vmin3_{norm_tf_method}_{t7_vtoplot}")
                         with c_p3_plot:
                             temp_tf_df = scan.filtered_tf_df.copy()
                             cols = temp_tf_df.columns.drop('freq')
@@ -1353,7 +1402,7 @@ with tab7:
                                 x=freqs, y=y_slice, mode='lines', name=f"τ = {t_val} ps", line=dict(color=c_color, width=2)
                             ))
                         
-                        y_axis_lbl = f"Normalized {t7_vtoplot} (a.u.)" if norm_tf_b else f"{t7_vtoplot} (a.u.)"
+                        y_axis_lbl = f"Normalized {t7_vtoplot} (a.u.)" if norm_tf_method != 'None' else f"{t7_vtoplot} (a.u.)"
                         fig_t7_cs.update_layout(
                             xaxis_title="Probe frequency ν_t (THz)", yaxis_title=y_axis_lbl, 
                             height=400, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0),

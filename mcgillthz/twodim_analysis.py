@@ -559,11 +559,11 @@ class THzExp:
         else:
             df.insert(0, 'time', np.arange(0, len(df[0])) * self.metadata['time_cal'])
         
-        if self.metadata['step'] == 0:
-            df.columns = ['time', '0.0']
-        else:
-            step = np.abs(self.metadata['step'])
-            df.columns = ['time'] + [round(x, 2) for x in np.arange(0, round(step * (df.shape[1]-1), 1), step)]
+        # Robust column renaming based on actual data shape
+        num_tau_cols = df.shape[1] - 1
+        step = np.abs(self.metadata['step'])
+        tau_values = [round(i * step, 2) for i in range(num_tau_cols)]
+        df.columns = ['time'] + tau_values
 
         return df
 
@@ -597,7 +597,7 @@ class THzExp:
         self.A.columns = ['time'] + list(np.round(taus, 2))
         self.B.columns = ['time'] + list(np.round(taus, 2))
 
-    def do_fft_all_ch(self, window=('tukey', 0.3), t_min=-np.inf, t_max=np.inf, Nt=None):
+    def do_fft_all_ch(self, window=('tukey', 0.3), t_min=-np.inf, t_max=np.inf, Nt=None, complexFFT=False):
         
         if Nt is None:
             power2 = 1
@@ -607,10 +607,23 @@ class THzExp:
         if window is None:
             window = 'boxcar'
 
-        fft_A, _ = do_fft_all_taus(self.A, window=window, min_time=t_min, max_time=t_max, pad_power2=power2)
-        fft_B, _ = do_fft_all_taus(self.B, window=window, min_time=t_min, max_time=t_max, pad_power2=power2)
-        fft_AB, _ = do_fft_all_taus(self.AB, window=window, min_time=t_min, max_time=t_max, pad_power2=power2)
-        fft_NL, _ = do_fft_all_taus(self.NL, window=window, min_time=t_min, max_time=t_max, pad_power2=power2)
+        if complexFFT:
+            Amp, Angle = do_fft_all_taus(self.A, window=window, min_time=t_min, max_time=t_max, pad_power2=power2)
+            fft_A = Amp * np.exp(1J*Angle)
+            
+            Amp, Angle = do_fft_all_taus(self.B, window=window, min_time=t_min, max_time=t_max, pad_power2=power2)
+            fft_B = Amp * np.exp(1J*Angle)
+
+            Amp, Angle = do_fft_all_taus(self.AB, window=window, min_time=t_min, max_time=t_max, pad_power2=power2)
+            fft_AB = Amp * np.exp(1J*Angle)
+
+            Amp, Angle = do_fft_all_taus(self.NL, window=window, min_time=t_min, max_time=t_max, pad_power2=power2)
+            fft_NL = Amp * np.exp(1J*Angle)
+        else:
+            fft_A, _ = do_fft_all_taus(self.A, window=window, min_time=t_min, max_time=t_max, pad_power2=power2)
+            fft_B, _ = do_fft_all_taus(self.B, window=window, min_time=t_min, max_time=t_max, pad_power2=power2)
+            fft_AB, _ = do_fft_all_taus(self.AB, window=window, min_time=t_min, max_time=t_max, pad_power2=power2)
+            fft_NL, _ = do_fft_all_taus(self.NL, window=window, min_time=t_min, max_time=t_max, pad_power2=power2)
 
         return fft_A, fft_B, fft_AB, fft_NL
 

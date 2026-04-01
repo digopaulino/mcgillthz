@@ -146,6 +146,12 @@ def plotly_2x2_grid(scan, title):
     fig.update_yaxes(title_text="Excitation delay τ (ps)", col=1)
     return fig
 
+def rotate_dataset_list(selected_path):
+    """Rotates the dataset list so that selected_path is at the first position."""
+    if selected_path in st.session_state.dataset_list:
+        idx = st.session_state.dataset_list.index(selected_path)
+        st.session_state.dataset_list = st.session_state.dataset_list[idx:] + st.session_state.dataset_list[:idx]
+
 # --- SIDEBAR CONTROLS ---
 st.sidebar.header("1. Data Loading")
 if st.sidebar.button("📁 Browse and Load Data", type="primary", width="stretch"):
@@ -200,6 +206,10 @@ with tab_correction:
                 except Exception as e:
                     st.error(f"Error processing {base}: {e}")
                 progress_bar.progress((idx + 1) / len(st.session_state.dataset_list))
+            
+            # Sort so ones WITH flips appear first
+            st.session_state.dataset_list.sort(key=lambda b: len(st.session_state.datasets[b]['flips']) == 0)
+            st.session_state.current_base_path = st.session_state.dataset_list[0] if st.session_state.dataset_list else None
             st.rerun()
 
         st.divider()
@@ -255,6 +265,7 @@ with tab_correction:
                         updated_data = auto_correct_dataset(selected_base_path, new_thresh, scan_orig=data['scan_original'])
                         st.session_state.datasets[selected_base_path] = updated_data
                         st.session_state.current_base_path = selected_base_path
+                        rotate_dataset_list(selected_base_path)
                     except Exception as e: st.error(f"Error: {e}")
                     st.rerun()
             
@@ -273,6 +284,7 @@ with tab_correction:
                         data['flips'].append({'tau_idx': tau_idx, 'type': manual_type, 'how': manual_how})
                         data['status'] = f"⚠️ Manual Type {manual_how} applied at τ = {manual_tau} ps."
                         st.session_state.datasets[selected_base_path] = data
+                        rotate_dataset_list(selected_base_path)
                         st.rerun()
             
             st.divider()
@@ -308,34 +320,44 @@ with tab_averaging:
             base_name = os.path.basename(root)
             
             with st.expander(f"📦 Group: {base_name} ({len(scans)} scans)", expanded=(len(scans) > 1)):
-                st.write("**Scans in this group:**")
+                st.write("**Select scans to include in the average:**")
+                selected_scans = []
                 for s in scans:
                     status = st.session_state.datasets[s]['status']
-                    st.write(f"- `{os.path.basename(s)}`: {status}")
+                    # Use a unique key for each checkbox
+                    if st.checkbox(f"`{os.path.basename(s)}`: {status}", value=True, key=f"check_{s}"):
+                        selected_scans.append(s)
                 
-                if len(scans) > 1:
-                    if st.button(f"🚀 Average and Save '{base_name}'", key=f"avg_{root}"):
-                        with st.spinner(f"Averaging {len(scans)} scans..."):
+                if len(selected_scans) >= 1:
+                    button_label = f"🚀 Average and Save {len(selected_scans)} Scans" if len(selected_scans) > 1 else "🚀 Save Corrected Scan"
+                    if st.button(button_label, key=f"avg_{root}"):
+                        with st.spinner(f"Processing {len(selected_scans)} scan(s)..."):
                             try:
-                                first_scan = st.session_state.datasets[scans[0]]['scan_corrected']
+                                first_scan = st.session_state.datasets[selected_scans[0]]['scan_corrected']
                                 time_axis = first_scan.A['time'].values
                                 tau_cols = first_scan.A.columns[1:]
                                 
-                                sum_A = np.zeros_like(first_scan.A.drop(columns='time').values)
-                                sum_B = np.zeros_like(first_scan.B.drop(columns='time').values)
-                                sum_AB = np.zeros_like(first_scan.AB.drop(columns='time').values)
+                                if len(selected_scans) > 1:
+                                    sum_A = np.zeros_like(first_scan.A.drop(columns='time').values)
+                                    sum_B = np.zeros_like(first_scan.B.drop(columns='time').values)
+                                    sum_AB = np.zeros_like(first_scan.AB.drop(columns='time').values)
+                                    
+                                    for s in selected_scans:
+                                        curr = st.session_state.datasets[s]['scan_corrected']
+                                        sum_A += curr.A.drop(columns='time').values
+                                        sum_B += curr.B.drop(columns='time').values
+                                        sum_AB += curr.AB.drop(columns='time').values
+                                    
+                                    avg_A_data = sum_A / len(selected_scans)
+                                    avg_B_data = sum_B / len(selected_scans)
+                                    avg_AB_data = sum_AB / len(selected_scans)
+                                else:
+                                    # Just one scan selected
+                                    avg_A_data = first_scan.A.drop(columns='time').values
+                                    avg_B_data = first_scan.B.drop(columns='time').values
+                                    avg_AB_data = first_scan.AB.drop(columns='time').values
                                 
-                                for s in scans:
-                                    curr = st.session_state.datasets[s]['scan_corrected']
-                                    sum_A += curr.A.drop(columns='time').values
-                                    sum_B += curr.B.drop(columns='time').values
-                                    sum_AB += curr.AB.drop(columns='time').values
-                                
-                                avg_A_data = sum_A / len(scans)
-                                avg_B_data = sum_B / len(scans)
-                                avg_AB_data = sum_AB / len(scans)
-                                
-                                # Create averaged DataFrames
+                                # Create DataFrames
                                 def make_df(data):
                                     df = pd.DataFrame(data, columns=tau_cols)
                                     df.insert(0, 'time', time_axis)
@@ -346,40 +368,54 @@ with tab_averaging:
                                 avg_AB = make_df(avg_AB_data)
                                 
                                 # SAVE LOGIC
-                                target_dir = os.path.dirname(root)
-                                raw_dir = os.path.join(target_dir, 'raw_files')
-                                os.makedirs(raw_dir, exist_ok=True)
+                                parent_of_root = os.path.dirname(root)
+                                if os.path.basename(parent_of_root) == 'raw_files':
+                                    output_root = os.path.join(os.path.dirname(parent_of_root), os.path.basename(root))
+                                    raw_dir = parent_of_root
+                                    move_required = False
+                                else:
+                                    output_root = root
+                                    raw_dir = os.path.join(parent_of_root, 'raw_files')
+                                    os.makedirs(raw_dir, exist_ok=True)
+                                    move_required = True
                                 
-                                # 1. Move ALL original files of ALL scans in group to raw_files
-                                for s in scans:
-                                    for ch in ['A', 'B', 'AB']:
-                                        orig_f = f"{s}_{ch}.csv"
-                                        if os.path.exists(orig_f):
-                                            shutil.move(orig_f, os.path.join(raw_dir, os.path.basename(orig_f)))
+                                # 1. Move ALL original files to raw_files (if not already there)
+                                if move_required:
+                                    for s in scans:
+                                        for ch in ['A', 'B', 'AB']:
+                                            orig_f = f"{s}_{ch}.csv"
+                                            if os.path.exists(orig_f):
+                                                shutil.move(orig_f, os.path.join(raw_dir, os.path.basename(orig_f)))
                                 
-                                # 2. Save averaged files to main folder as root_A.csv etc.
-                                # Use header from first scan's first file if possible
+                                # 2. Save result to the output_root location
                                 def save_with_header(df, path, original_sample_path, ch):
-                                    # Try to find a header from moved files
-                                    moved_orig = os.path.join(raw_dir, os.path.basename(f"{original_sample_path}_{ch}.csv"))
+                                    source_file = os.path.join(raw_dir, os.path.basename(f"{original_sample_path}_{ch}.csv"))
                                     header = ""
-                                    if os.path.exists(moved_orig):
-                                        with open(moved_orig, 'r') as f:
+                                    if os.path.exists(source_file):
+                                        with open(source_file, 'r') as f:
                                             header = f.readline().strip()
                                     
                                     data_to_write = df.drop(columns='time').values.T
                                     np.savetxt(path, data_to_write, delimiter=',', header=header, comments='')
 
-                                save_with_header(avg_A, f"{root}_A.csv", scans[0], 'A')
-                                save_with_header(avg_B, f"{root}_B.csv", scans[0], 'B')
-                                save_with_header(avg_AB, f"{root}_AB.csv", scans[0], 'AB')
+                                save_with_header(avg_A, f"{output_root}_A.csv", selected_scans[0], 'A')
+                                save_with_header(avg_B, f"{output_root}_B.csv", selected_scans[0], 'B')
+                                save_with_header(avg_AB, f"{output_root}_AB.csv", selected_scans[0], 'AB')
                                 
-                                st.success(f"Successfully averaged {len(scans)} scans into `{base_name}` and moved originals to `raw_files/`.")
+                                if len(selected_scans) > 1:
+                                    st.success(f"Successfully averaged {len(selected_scans)} scans into `{os.path.basename(output_root)}`.")
+                                else:
+                                    st.success(f"Successfully saved corrected scan `{os.path.basename(output_root)}`.")
+                                    
+                                if move_required:
+                                    st.info(f"Originals moved to `{os.path.basename(raw_dir)}/`.")
+                                else:
+                                    st.info(f"Result saved in parent directory: `{os.path.dirname(output_root)}/`.")
                                 st.balloons()
                             except Exception as e:
-                                st.error(f"Error during averaging: {e}")
+                                st.error(f"Error during saving: {e}")
                 else:
-                    st.info("Only one scan found in this group. Averaging requires at least two scans.")
+                    st.warning("No scans selected.")
 
 st.sidebar.divider()
 st.sidebar.info("This GUI combines Phase Flip Correction with Scan Averaging. Correct your scans in Tab 1, then use Tab 2 to average groups of scans.")
