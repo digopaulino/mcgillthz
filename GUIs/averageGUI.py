@@ -176,7 +176,8 @@ if st.sidebar.button("📁 Browse and Load Data", type="primary", width="stretch
                     'flips': [],
                     'status': 'Loaded. Click "Auto-Detect & Correct" to process.',
                     'is_saved': False,
-                    'noisy': False
+                    'noisy': False,
+                    'cleared': False
                 }
             except Exception as e:
                 st.sidebar.error(f"Failed to load {base_name_short}: {e}")
@@ -221,9 +222,10 @@ with tab_correction:
             data = st.session_state.datasets[p]
             b_name = os.path.basename(p)
             noisy_tag = " ⚠️" if data.get('noisy', False) else ""
+            clear_tag = " 🔒" if data.get('cleared', False) else ""
             if len(data['flips']) > 0:
-                return f"🔄 {b_name} ({len(data['flips'])} flips){noisy_tag}"
-            return f"✅ {b_name}{noisy_tag}"
+                return f"🔄 {b_name} ({len(data['flips'])} flips){noisy_tag}{clear_tag}"
+            return f"✅ {b_name}{noisy_tag}{clear_tag}"
         
         if st.session_state.current_base_path not in st.session_state.dataset_list:
             st.session_state.current_base_path = st.session_state.dataset_list[0] if st.session_state.dataset_list else None
@@ -246,9 +248,10 @@ with tab_correction:
             st.selectbox("Select Dataset", options=st.session_state.dataset_list, format_func=get_display_name, key='current_base_path', label_visibility="collapsed")
         with col_next: st.button("Next ➡️", on_click=go_next, width="stretch")
             
-        selected_base_path = st.session_state.current_base_path
+            selected_base_path = st.session_state.current_base_path
         if selected_base_path and selected_base_path in st.session_state.datasets:
             data = st.session_state.datasets[selected_base_path]
+            is_cleared = data.get('cleared', False)
             
             if "No flips detected" in data['status']: st.success(data['status'])
             elif "Type 2" in data['status']: st.info(data['status'])
@@ -259,10 +262,13 @@ with tab_correction:
                 flip_desc = ", ".join([f"τ={taus[f['tau_idx']]}ps ({f['type']})" for f in data['flips']])
                 st.write(f"**Detected Phase Flips:** {flip_desc}")
             
+            if is_cleared:
+                st.warning("🔒 This scan is cleared and locked. Uncheck 'Scan cleared' below to edit.")
+
             with st.expander("⚙️ Re-evaluate Dataset with New Threshold"):
                 col1, col2 = st.columns([2, 1])
-                new_thresh = col1.number_input("New Detection Threshold (Sigma)", value=4.0, step=0.5, key="new_thresh_input")
-                if col2.button("Re-detect & Correct", width="stretch"):
+                new_thresh = col1.number_input("New Detection Threshold (Sigma)", value=4.0, step=0.5, key="new_thresh_input", disabled=is_cleared)
+                if col2.button("Re-detect & Correct", width="stretch", disabled=is_cleared):
                     try:
                         updated_data = auto_correct_dataset(selected_base_path, new_thresh, scan_orig=data['scan_original'])
                         st.session_state.datasets[selected_base_path] = updated_data
@@ -274,13 +280,13 @@ with tab_correction:
             with st.expander("➕ Force Manual Correction"):
                 c_man1, c_man2, c_man3, c_man4 = st.columns([1.5, 2, 1.5, 1])
                 taus_list = data['scan_original'].A.columns[1:].astype(float)
-                manual_tau = c_man1.selectbox("Delay τ (ps):", options=taus_list, key=f"manual_tau_{selected_base_path}")
-                manual_how_str = c_man2.selectbox("Method:", options=["1 - Average Adjacent", "2 - Analytical Math"], key=f"manual_how_{selected_base_path}")
+                manual_tau = c_man1.selectbox("Delay τ (ps):", options=taus_list, key=f"manual_tau_{selected_base_path}", disabled=is_cleared)
+                manual_how_str = c_man2.selectbox("Method:", options=["1 - Average Adjacent", "2 - Analytical Math"], key=f"manual_how_{selected_base_path}", disabled=is_cleared)
                 manual_how = int(manual_how_str.split(" -")[0])
-                manual_type = c_man3.selectbox("Flip Type:", options=["both", "A", "B"], key=f"manual_type_{selected_base_path}")
+                manual_type = c_man3.selectbox("Flip Type:", options=["both", "A", "B"], key=f"manual_type_{selected_base_path}", disabled=is_cleared)
                 with c_man4:
                     st.markdown("<br>", unsafe_allow_html=True)
-                    if st.button("Apply", width="stretch", key=f"force_btn_{selected_base_path}"):
+                    if st.button("Apply", width="stretch", key=f"force_btn_{selected_base_path}", disabled=is_cleared):
                         tau_idx = list(taus_list).index(manual_tau)
                         data['scan_corrected'].correct_flip(tau_idx, manual_type, how=manual_how)
                         data['flips'].append({'tau_idx': tau_idx, 'type': manual_type, 'how': manual_how})
@@ -290,15 +296,6 @@ with tab_correction:
                         st.rerun()
             
             st.divider()
-            c_flag1, c_flag2 = st.columns([1, 4])
-            is_noisy = c_flag1.checkbox("Flag scan as noisy", value=data.get('noisy', False), key=f"noisy_{selected_base_path}")
-            if is_noisy != data.get('noisy', False):
-                st.session_state.datasets[selected_base_path]['noisy'] = is_noisy
-                st.rerun()
-            if is_noisy:
-                c_flag2.warning("This scan is flagged as noisy.")
-
-            st.divider()
             col_bef, col_aft = st.columns(2)
             with col_bef:
                 st.markdown(f"**Original Data**")
@@ -306,6 +303,24 @@ with tab_correction:
             with col_aft:
                 st.markdown(f"**Final Data**")
                 st.plotly_chart(plotly_2x2_grid(data['scan_corrected'], "Corrected Data"), width="stretch")
+
+            st.divider()
+            c_flags1, c_flags2 = st.columns(2)
+            with c_flags1:
+                is_noisy = st.checkbox("Flag scan as noisy", value=data.get('noisy', False), key=f"noisy_{selected_base_path}")
+                if is_noisy != data.get('noisy', False):
+                    st.session_state.datasets[selected_base_path]['noisy'] = is_noisy
+                    st.rerun()
+                if is_noisy:
+                    st.warning("⚠️ This scan is flagged as noisy.")
+            
+            with c_flags2:
+                is_cleared_check = st.checkbox("Scan cleared", value=is_cleared, key=f"cleared_{selected_base_path}")
+                if is_cleared_check != is_cleared:
+                    st.session_state.datasets[selected_base_path]['cleared'] = is_cleared_check
+                    st.rerun()
+                if is_cleared_check:
+                    st.success("🔒 Scan verified and cleared.")
 
 # --- TAB 2: AVERAGING ---
 with tab_averaging:
