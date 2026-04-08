@@ -87,34 +87,26 @@ def auto_correct_dataset(base_path, threshold, scan_orig=None):
             'is_saved': False
         }
     else:
-        # Attempt Type 2
-        scan_t2 = THzExp(base_path, shift_times=True)
-        for i, t in zip(flip_indices, flip_types):
-            scan_t2.correct_flip(i, t, how=2)
-            
-        rem_indices, _ = scan_t2.detect_flips(threshold_sigma=threshold)
+        # Create a copy for correction
+        scan_corrected = THzExp(base_path, shift_times=True)
+        flips_info = []
         
-        if len(rem_indices) == 0:
-            return {
-                'scan_original': scan_orig,
-                'scan_corrected': scan_t2,
-                'flips': [{'tau_idx': i, 'type': t, 'how': 2} for i, t in zip(flip_indices, flip_types)],
-                'status': f'🛠️ Corrected using Type 2 (Analytical Math) at {threshold}σ.',
-                'is_saved': False
-            }
-        else:
-            # Fallback to Type 1
-            scan_t1 = THzExp(base_path, shift_times=True)
-            for i, t in zip(flip_indices, flip_types):
-                scan_t1.correct_flip(i, t, how=1)
-                
-            return {
-                'scan_original': scan_orig,
-                'scan_corrected': scan_t1,
-                'flips': [{'tau_idx': i, 'type': t, 'how': 1} for i, t in zip(flip_indices, flip_types)],
-                'status': f'⚠️ Corrected using Type 1 (Average Adjacent) at {threshold}σ - Type 2 verification failed.',
-                'is_saved': False
-            }
+        for i, t in zip(flip_indices, flip_types):
+            method = scan_corrected.check_flip_and_correct(i, t)
+            flips_info.append({'tau_idx': i, 'type': t, 'how': method})
+            
+        type2_count = sum(1 for f in flips_info if f['how'] == 2)
+        type1_count = sum(1 for f in flips_info if f['how'] == 1)
+        
+        status_msg = f"🛠️ Corrected {len(flips_info)} flips at {threshold}σ: {type2_count} Type 2 (Analytical), {type1_count} Type 1 (Average)."
+        
+        return {
+            'scan_original': scan_orig,
+            'scan_corrected': scan_corrected,
+            'flips': flips_info,
+            'status': status_msg,
+            'is_saved': False
+        }
 
 def plotly_2x2_grid(scan, title):
     """Renders a 2x2 interactive grid using Plotly."""
@@ -288,7 +280,7 @@ with tab_correction:
                     st.markdown("<br>", unsafe_allow_html=True)
                     if st.button("Apply", width="stretch", key=f"force_btn_{selected_base_path}", disabled=is_cleared):
                         tau_idx = list(taus_list).index(manual_tau)
-                        data['scan_corrected'].correct_flip(tau_idx, manual_type, how=manual_how)
+                        data['scan_corrected'].NL, data['scan_corrected'].AB, data['scan_corrected'].A, data['scan_corrected'].B = data['scan_corrected'].correct_flip(tau_idx, manual_type, how=manual_how)
                         data['flips'].append({'tau_idx': tau_idx, 'type': manual_type, 'how': manual_how})
                         data['status'] = f"⚠️ Manual Type {manual_how} applied at τ = {manual_tau} ps."
                         st.session_state.datasets[selected_base_path] = data

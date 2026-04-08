@@ -2,9 +2,11 @@ import numpy as np      # type: ignore
 import pandas as pd     # type:ignore
 from scipy.optimize import minimize         # type: ignore
 from scipy.interpolate import PchipInterpolator  # type: ignore
+from scipy.signal import hilbert
 from tqdm import tqdm           # type: ignore
 from numpy.fft import fft2, fftshift, fftfreq, ifftshift   # type: ignore
 from scipy.interpolate import RectBivariateSpline   # type: ignore
+
 
 from .fft_utils import *
 from .import_utils import *
@@ -30,6 +32,44 @@ def get_2d_metadata(filename):
 
     return metadata
 
+
+def fit_leak_NL(NL_df, A_df, tau_min, tau_max, t_min, t_max, C0=1e-3):
+    ts = NL_df['time'].values
+    taus = NL_df.columns[1:].astype(float)  
+
+    t_region = (ts > t_min) & (ts < t_max)
+    tau_region = (taus > tau_min) & (taus < tau_max)
+    mask_2d = t_region[:, np.newaxis] & tau_region[np.newaxis, :]
+
+    E_NL = NL_df.drop(columns='time')
+    red_NL = E_NL.values[mask_2d].copy()
+    
+    E_A = A_df.drop(columns='time')
+    red_A = E_A.values[mask_2d].copy()
+
+    hilb_A = np.imag(hilbert(E_A, axis=0))
+    red_hilb = hilb_A[mask_2d].copy()
+    
+    def leak_residual(params, NL_w_leak, A_field, A_imag):
+        C_re , C_im = params
+        simulated_blank = C_re * A_field - C_im * A_imag 
+        error = np.sum((NL_w_leak - simulated_blank)**2)
+        return error
+    
+    result = minimize(leak_residual, [C0,0], args=(red_NL.flatten(), red_A.flatten(), red_hilb.flatten()), method='Powell')
+
+    C_re_opt, C_im_opt = result.x
+
+    C_amp = np.sqrt(C_re_opt**2 + C_im_opt**2)
+    C_phase = np.arctan2(C_im_opt, C_re_opt)
+    # print(f"Complex C Optimized -> Amplitude: {C_amp:.4f}, Phase: {C_phase:.4f} rad")
+
+
+    no_bg_data = E_NL - (C_re_opt * E_A - C_im_opt * hilb_A)
+    
+    df_out = pd.DataFrame(no_bg_data, columns=NL_df.columns[1:])
+    df_out.insert(0, 'time', ts)
+    return df_out, [C_amp, C_phase]
 
 
 def subtract_leak_NL(df, tau_min, tau_max, t_min, t_max):
@@ -116,6 +156,108 @@ def subtract_leak_NL(df, tau_min, tau_max, t_min, t_max):
     df_out = pd.DataFrame(no_bg_data, columns=df.columns[1:])
     df_out.insert(0, 'time', ts)
     return df_out
+
+
+
+def fit_chi2_NL(NL_df, A_df, B_df, tau_min, tau_max, t_min, t_max, C0=5e-4, method='Powell'):
+    ts = NL_df['time'].values
+    taus = NL_df.columns[1:].astype(float)  
+
+    t_region = (ts > t_min) & (ts < t_max)
+    tau_region = (taus > tau_min) & (taus < tau_max)
+    mask_2d = t_region[:, np.newaxis] & tau_region[np.newaxis, :]
+
+    E_NL = NL_df.drop(columns='time')
+    red_NL = E_NL.values[mask_2d].copy()
+    
+    E_A = A_df.drop(columns='time')
+    E_B = B_df.drop(columns='time')
+
+    # Chi2 field term
+    S = E_A * E_B
+    hilb_S = np.imag(hilbert(S, axis=0))
+
+    red_S = S.values[mask_2d].copy()
+    red_hilb = hilb_S[mask_2d].copy()
+    
+    def leak_residual(params, NL_signal, S_term, S_hilb):
+        C_re , C_im = params
+        simulated_blank = C_re * S_term - C_im * S_hilb
+        error = np.sum((NL_signal - simulated_blank)**2)
+        return error
+    
+    result = minimize(leak_residual, [C0,0], args=(red_NL.flatten(), red_S.flatten(), red_hilb.flatten()), method=method)
+
+    C_re_opt, C_im_opt = result.x
+
+    C_amp = np.sqrt(C_re_opt**2 + C_im_opt**2)
+    C_phase = np.arctan2(C_im_opt, C_re_opt)
+    print(f"Complex C Optimized -> Amplitude: {C_amp:.4f}, Phase: {C_phase:.4f} rad")
+
+
+    sim_data = (C_re_opt * S - C_im_opt * hilb_S)
+    
+    df_out = pd.DataFrame(sim_data, columns=NL_df.columns[1:])
+    df_out.insert(0, 'time', ts)
+    return df_out, [C_amp, C_phase]    
+
+
+def fit_chi23_NL(NL_df, A_df, B_df, tau_min, tau_max, t_min, t_max, C1=5e-4, C2=1e-4, C3=1e-4, method='Powell'):
+    ts = NL_df['time'].values
+    taus = NL_df.columns[1:].astype(float)  
+
+    t_region = (ts > t_min) & (ts < t_max)
+    tau_region = (taus > tau_min) & (taus < tau_max)
+    mask_2d = t_region[:, np.newaxis] & tau_region[np.newaxis, :]
+
+    E_NL = NL_df.drop(columns='time')
+    red_NL = E_NL.values[mask_2d].copy()
+    
+    E_A = A_df.drop(columns='time')
+    E_B = B_df.drop(columns='time')
+
+    # Chi2 field term
+    S1 = E_A * E_B
+    hilb_S1 = np.imag(hilbert(S1, axis=0))
+
+    # Chi3 field terms
+    S2 = E_A * E_B**2
+    hilb_S2 = np.imag(hilbert(S2, axis=0))
+
+    S3 = E_A**2 * E_B
+    hilb_S3 = np.imag(hilbert(S3, axis=0))
+
+    red_S1 = S1.values[mask_2d].copy()
+    red_S2 = S2.values[mask_2d].copy()
+    red_S3 = S3.values[mask_2d].copy()
+    red_hilb1 = hilb_S1[mask_2d].copy()
+    red_hilb2 = hilb_S2[mask_2d].copy()
+    red_hilb3 = hilb_S3[mask_2d].copy()
+    
+    def leak_residual(params, NL_signal, S1, S1_hilb, S2, S2_hilb, S3, S3_hilb):
+        C1_re , C1_im, C2_re, C2_im, C3_re, C3_im = params
+        simulated_blank = (C1_re * S1 - C1_im * S1_hilb) + (C2_re * S2 - C2_im * S2_hilb) + + (C3_re * S3 - C3_im * S3_hilb)
+        error = np.sum((NL_signal - simulated_blank)**2)
+        return error
+    
+    result = minimize(leak_residual, [C1,0, C2, 0, C3, 0], 
+        args=(red_NL.flatten(), red_S1.flatten(), red_hilb1.flatten(), red_S2.flatten(), red_hilb2.flatten(), red_S3.flatten(), red_hilb3.flatten()), 
+        method=method)
+
+    C1_re_opt , C1_im_opt, C2_re_opt, C2_im_opt, C3_re_opt, C3_im_opt  = result.x
+
+    print(f'''C1 EA EB + C2 EA EB^2 + C3 EA^2 EB
+C1: Amplitude = {np.sqrt(C1_re_opt**2 + C1_im_opt**2):.2e}, Phase = {np.arctan2(C1_im_opt, C1_re_opt):.2f} rad
+C2: Amplitude = {np.sqrt(C2_re_opt**2 + C2_im_opt**2):.2e}, Phase = {np.arctan2(C2_im_opt, C2_re_opt):.2f} rad
+C3: Amplitude = {np.sqrt(C3_re_opt**2 + C3_im_opt**2):.2e}, Phase = {np.arctan2(C3_im_opt, C3_re_opt):.2f} rad''')
+    
+
+    sim_data = (C1_re_opt * S1 - C1_im_opt * hilb_S1) + (C2_re_opt * S2 - C2_im_opt * hilb_S2) + + (C3_re_opt * S3 - C3_im_opt * hilb_S3)
+
+    
+    df_out = pd.DataFrame(sim_data, columns=NL_df.columns[1:])
+    df_out.insert(0, 'time', ts)
+    return df_out, result.x  
 
 
 
@@ -579,6 +721,8 @@ class THzExp:
         NL = AB - A - B
         NL['time'] = A['time']
         return NL, AB, A, B
+
+
     
     def _shift_times(self):
         """Considers the maximum AB position, and shifts t and tau so that is zeroed"""
@@ -742,12 +886,13 @@ class THzExp:
 
 
 
-    def plot_2d_fft(self, vmax=30, vmin=0, title='2D FFT', cmap='magma', log_scale=False, Nt=None, Ntau=None, value_to_plot='abs'):
+    def plot_2d_fft(self, vmax=30, vmin=0, title='2D FFT', cmap='magma', log_scale=False, Nt=None, Ntau=None, value_to_plot='abs', ax=None, fig=None):
         """Plot stored 2D FFT result."""
         if self.ft_data is None:
             raise ValueError("No FFT data found. Run add_fft() first.")
 
-        fig, ax = plt.subplots(figsize=(8, 6))
+        if (ax is None) or (fig is None):
+            fig, ax = plt.subplots(figsize=(8, 6))
 
         freq_t = self.freq_t
         freq_tau = self.freq_tau
@@ -899,8 +1044,7 @@ class THzExp:
             flip_types : list of str
                 The type of flip detected at the corresponding index: 'A', 'B', or 'both'.
             """
-            import numpy as np
-            
+
             ts = self.A['time'].values
             taus = self.A.columns[1:].astype(float)
             t_step = ts[1] - ts[0]
@@ -980,13 +1124,24 @@ class THzExp:
                 1 - Average noise. Replaces the A, B, AB, and NL traces with the average 
                     of adjacent tau steps (shifts moving channels to stationary frame first).
                 2 - Correct flip. Applies analytical correction for channel assignment errors.
+            
+            Returns
+            -------
+            NL, AB, A, B : pd.DataFrame
+                The corrected dataframes.
             """
+            # Create copies to avoid modifying the original dataframes
+            A = self.A.copy()
+            B = self.B.copy()
+            AB = self.AB.copy()
+            NL = self.NL.copy()
+
             if how == 0:
-                return
+                return NL, AB, A, B
                 
             col = tau_index + 1  # Offset by 1 because column 0 is 'time'
-            ts = self.A['time'].values
-            taus = self.A.columns[1:].astype(float)
+            ts = A['time'].values
+            taus = A.columns[1:].astype(float)
             t_step = ts[1] - ts[0]
             tau_current = taus[tau_index]
             
@@ -1019,14 +1174,14 @@ class THzExp:
                     return shifted
 
                 # B and NL are steady in time, average without shifting
-                for df in [self.B, self.NL]:
+                for df in [B, NL]:
                     val_prev = df.iloc[:, prev_idx + 1].values
                     val_next = df.iloc[:, next_idx + 1].values
                     df.iloc[:, col] = (val_prev + val_next) / 2.0
                 
                 # A move with tau, average in the stationary frame
-                val_prev = self.A.iloc[:, prev_idx + 1].values
-                val_next = self.A.iloc[:, next_idx + 1].values
+                val_prev = A.iloc[:, prev_idx + 1].values
+                val_next = A.iloc[:, next_idx + 1].values
                 
                 # 1. Shift adjacent traces to the stationary frame
                 stat_prev = get_stationary(val_prev, taus[prev_idx])
@@ -1036,20 +1191,19 @@ class THzExp:
                 stat_avg = (stat_prev + stat_next) / 2.0
                 
                 # 3. Shift the averaged trace back to the lab frame for the current tau
-                self.A.iloc[:, col] = get_lab_frame(stat_avg, tau_current)
+                A.iloc[:, col] = get_lab_frame(stat_avg, tau_current)
                 
                 # AB calculated from A, B and NL
-                
-                self.AB.iloc[:, col] = self.A.iloc[:, col] + self.B.iloc[:, col] + self.NL.iloc[:, col]
+                AB.iloc[:, col] = A.iloc[:, col] + B.iloc[:, col] + NL.iloc[:, col]
 
             # ---------------------------------------------------------
             # Method 2: Analytical channel correction
             # ---------------------------------------------------------
             elif how == 2:
                 # Keep original values for the analytical correction
-                old_A = self.A.iloc[:, col].values.copy()
-                old_B = self.B.iloc[:, col].values.copy()
-                old_AB = self.AB.iloc[:, col].values.copy()
+                old_A = A.iloc[:, col].values.copy()
+                old_B = B.iloc[:, col].values.copy()
+                old_AB = AB.iloc[:, col].values.copy()
                 
                 if flip_type == 'B':
                     new_AB = old_A - old_AB
@@ -1064,12 +1218,93 @@ class THzExp:
                     new_A = old_AB - old_B
                     new_B = old_A - old_B
                 else:
-                    return
+                    return NL, AB, A, B
 
                 # Apply new arrays
-                self.AB.iloc[:, col] = new_AB
-                self.A.iloc[:, col] = new_A
-                self.B.iloc[:, col] = new_B
+                AB.iloc[:, col] = new_AB
+                A.iloc[:, col] = new_A
+                B.iloc[:, col] = new_B
                 
                 # Standard NL recalculation: new_AB - new_A - new_B 
-                self.NL.iloc[:, col] = new_AB - new_A - new_B
+                NL.iloc[:, col] = AB.iloc[:, col] - A.iloc[:, col] - B.iloc[:, col]
+                
+            return NL, AB, A, B
+    
+
+
+    def check_flip_and_correct(self, tau_index, flip_type):
+            """
+            Checks if type 2 correction (analytical) results in a better RMS 
+            for all channels compared to the original noisy data.
+            If it does, it applies type 2. If not, it applies type 1 (averaging).
+            
+            Parameters
+            ----------
+            tau_index : int
+                The index of the tau delay where the flip occurs.
+            flip_type : str
+                The type of flip detected: 'A', 'B', or 'both'.
+
+            Returns
+            -------
+            int
+                The correction method applied (1 or 2).
+            """
+            col = tau_index + 1
+            ts = self.A['time'].values
+            taus = self.A.columns[1:].astype(float)
+            t_step = ts[1] - ts[0]
+            tau_current = taus[tau_index]
+            
+            # Helper to get stationary RMS for Channel A
+            def get_stationary_rms(df_A, tau_val, column_idx):
+                trace = df_A.iloc[:, column_idx].values
+                shift_indices = int(round(tau_val / t_step))
+                if shift_indices > 0:
+                    shifted = np.roll(trace, shift_indices)
+                    shifted[:shift_indices] = 0
+                elif shift_indices < 0:
+                    shifted = np.roll(trace, shift_indices)
+                    shifted[shift_indices:] = 0
+                else:
+                    shifted = trace
+                return np.std(shifted)
+
+            # Original RMS (at that tau step)
+            # Channel A must be shifted to stationary frame first
+            rms_orig = {
+                'A': get_stationary_rms(self.A, tau_current, col),
+                'B': np.std(self.B.iloc[:, col].values),
+                'AB': np.std(self.AB.iloc[:, col].values),
+                'NL': np.std(self.NL.iloc[:, col].values)
+            }
+            
+            # Try Type 2
+            NL2, AB2, A2, B2 = self.correct_flip(tau_index, flip_type, how=2)
+            
+            # Type 2 RMS
+            rms_type2 = {
+                'A': get_stationary_rms(A2, tau_current, col),
+                'B': np.std(B2.iloc[:, col].values),
+                'AB': np.std(AB2.iloc[:, col].values),
+                'NL': np.std(NL2.iloc[:, col].values)
+            }
+            
+            # Improvement check: compare average RMS of A, B, AB
+            avg_rms_orig = (rms_orig['A'] + rms_orig['B'] + rms_orig['AB']) / 3.0
+            avg_rms_type2 = (rms_type2['A'] + rms_type2['B'] + rms_type2['AB']) / 3.0
+            
+            if avg_rms_type2 < avg_rms_orig:
+                # Type 2 is better
+                self.NL, self.AB, self.A, self.B = NL2, AB2, A2, B2
+                return 2
+            else:
+                # Type 2 didn't help, use Type 1
+                NL1, AB1, A1, B1 = self.correct_flip(tau_index, flip_type, how=1)
+                self.NL, self.AB, self.A, self.B = NL1, AB1, A1, B1
+                return 1
+
+
+            # print(f"Applied Type 1 correction at tau_index {tau_index}")
+    # def check_flip_correction(self, tau_index, flip_type):
+
