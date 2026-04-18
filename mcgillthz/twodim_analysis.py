@@ -259,6 +259,70 @@ C3: Amplitude = {np.sqrt(C3_re_opt**2 + C3_im_opt**2):.2e}, Phase = {np.arctan2(
     df_out.insert(0, 'time', ts)
     return df_out, result.x  
 
+def fit_leakchi23_NL(NL_df, A_df, B_df, tau_min, tau_max, t_min, t_max, C0=1e-4, C1=5e-4, C2=1e-4, C3=1e-4, method='Powell'):
+    ts = NL_df['time'].values
+    taus = NL_df.columns[1:].astype(float)  
+
+    t_region = (ts > t_min) & (ts < t_max)
+    tau_region = (taus > tau_min) & (taus < tau_max)
+    mask_2d = t_region[:, np.newaxis] & tau_region[np.newaxis, :]
+
+    E_NL = NL_df.drop(columns='time')
+    red_NL = E_NL.values[mask_2d].copy()
+    
+    E_A = A_df.drop(columns='time')
+    E_B = B_df.drop(columns='time')
+
+    # leak term
+    EA = E_A*E_A
+    hilb_EA = np.imag(hilbert(EA, axis=0))
+
+    # Chi2 field term
+    S1 = E_A * E_B
+    hilb_S1 = np.imag(hilbert(S1, axis=0))
+
+    # Chi3 field terms
+    S2 = E_A * E_B**2
+    hilb_S2 = np.imag(hilbert(S2, axis=0))
+
+    S3 = E_A**2 * E_B
+    hilb_S3 = np.imag(hilbert(S3, axis=0))
+
+
+    red_EA = EA.values[mask_2d].copy()
+    red_hilbA = hilb_EA[mask_2d].copy()
+    red_S1 = S1.values[mask_2d].copy()
+    red_S2 = S2.values[mask_2d].copy()
+    red_S3 = S3.values[mask_2d].copy()
+    red_hilb1 = hilb_S1[mask_2d].copy()
+    red_hilb2 = hilb_S2[mask_2d].copy()
+    red_hilb3 = hilb_S3[mask_2d].copy()
+    
+    def leak_residual(params, NL_signal, EA, EA_hilb, S1, S1_hilb, S2, S2_hilb, S3, S3_hilb):
+        C0_re , C0_im, C1_re , C1_im, C2_re, C2_im, C3_re, C3_im = params
+        simulated_blank = (C0_re * EA - C0_im * EA_hilb) + (C1_re * S1 - C1_im * S1_hilb) + (C2_re * S2 - C2_im * S2_hilb) + + (C3_re * S3 - C3_im * S3_hilb)
+        error = np.sum((NL_signal - simulated_blank)**2)
+        return error
+    
+    result = minimize(leak_residual, [C0,0, C1,0, C2, 0, C3, 0], 
+        args=(red_NL.flatten(), red_EA.flatten(), red_hilbA.flatten(), red_S1.flatten(), red_hilb1.flatten(), red_S2.flatten(), red_hilb2.flatten(), red_S3.flatten(), red_hilb3.flatten()), 
+        method=method)
+
+    C0_re_opt , C0_im_opt, C1_re_opt , C1_im_opt, C2_re_opt, C2_im_opt, C3_re_opt, C3_im_opt  = result.x
+
+    print(f'''C0 EA + C1 EA EB + C2 EA EB^2 + C3 EA^2 EB
+C0: Amplitude = {np.sqrt(C0_re_opt**2 + C0_im_opt**2):.2e}, Phase = {np.arctan2(C0_im_opt, C0_re_opt):.2f} rad
+C1: Amplitude = {np.sqrt(C1_re_opt**2 + C1_im_opt**2):.2e}, Phase = {np.arctan2(C1_im_opt, C1_re_opt):.2f} rad
+C2: Amplitude = {np.sqrt(C2_re_opt**2 + C2_im_opt**2):.2e}, Phase = {np.arctan2(C2_im_opt, C2_re_opt):.2f} rad
+C3: Amplitude = {np.sqrt(C3_re_opt**2 + C3_im_opt**2):.2e}, Phase = {np.arctan2(C3_im_opt, C3_re_opt):.2f} rad''')
+    
+
+    sim_data = (C0_re_opt * EA - C0_im_opt * hilb_EA) + (C1_re_opt * S1 - C1_im_opt * hilb_S1) \
+                    + (C2_re_opt * S2 - C2_im_opt * hilb_S2) + + (C3_re_opt * S3 - C3_im_opt * hilb_S3)
+    
+    df_out = pd.DataFrame(sim_data, columns=NL_df.columns[1:])
+    df_out.insert(0, 'time', ts)
+    return df_out, result.x  
 
 
 def subtract_still_leak_NL(df, tau_min, tau_max, t_min, t_max):
@@ -1023,9 +1087,10 @@ class THzExp:
 
             return tau_slider, ax
 
-    def detect_flips(self, threshold_sigma=4.0):
+    def detect_flips(self, threshold_corr=0.5, amp_tolerance=0.5, N=50, A_amp_tol_factor=5):
             """
-            Detects unusual noise or 'flips' in the A and B channels of the dataset.
+            Detects unusual noise or 'flips' in the A and B channels of the dataset 
+            using a hybrid approach: Pearson correlation (shape) and Peak-to-Peak (amplitude).
             
             Channel B is steady in time, so traces are compared directly.
             Channel A moves in time with tau, so it is shifted to a stationary 
@@ -1033,9 +1098,15 @@ class THzExp:
             
             Parameters
             ----------
-            threshold_sigma : float, optional
-                The number of standard deviations above the median error to classify 
-                a tau step as a 'flip'. Default is 4.0.
+            threshold_corr : float, optional
+                The Pearson correlation coefficient threshold. Traces with a score 
+                lower than this value are classified as a 'flip'. Default is 0.5.
+            amp_tolerance : float, optional
+                The allowed fractional deviation of the peak-to-peak amplitude 
+                compared to the reference. Default is 0.5 (50% deviation).
+            N : int, optional
+                The number of data points around the peak of the signal to use 
+                for calculating the metrics. Default is 50.
                 
             Returns
             -------
@@ -1049,16 +1120,54 @@ class THzExp:
             taus = self.A.columns[1:].astype(float)
             t_step = ts[1] - ts[0]
             
+            # Helper function to get safe window bounds
+            def get_window_bounds(ref_signal, peak_idx, window_size):
+                half_w = window_size // 2
+                start_idx = peak_idx - half_w
+                end_idx = start_idx + window_size
+                
+                if start_idx < 0:
+                    start_idx = 0
+                    end_idx = min(len(ref_signal), window_size)
+                elif end_idx > len(ref_signal):
+                    end_idx = len(ref_signal)
+                    start_idx = max(0, len(ref_signal) - window_size)
+                    
+                return start_idx, end_idx
+
+            # Helper function to calculate Pearson correlation vectorized
+            def calc_pearson(data_window, ref_window):
+                centered_data = data_window - np.mean(data_window, axis=0)
+                centered_ref = ref_window - np.mean(ref_window)
+                
+                covariance = np.sum(centered_data * centered_ref[:, np.newaxis], axis=0)
+                std_data = np.sqrt(np.sum(centered_data**2, axis=0))
+                std_ref = np.sqrt(np.sum(centered_ref**2))
+                
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    corr = covariance / (std_data * std_ref)
+                    corr = np.nan_to_num(corr, nan=0.0)
+                    
+                return corr
+
             # ---------------------------------------------------------
             # 1. Check Channel B (Steady in time)
             # ---------------------------------------------------------
             data_B = self.B.drop(columns='time').values
             ref_B = np.median(data_B, axis=1)
-            mse_B = np.mean((data_B - ref_B[:, np.newaxis])**2, axis=0)
             
-            med_mse_B = np.median(mse_B)
-            std_mse_B = np.std(mse_B)
-            mask_B = mse_B > (med_mse_B + threshold_sigma * std_mse_B)
+            peak_idx_B = np.argmax(np.abs(ref_B))
+            start_B, end_B = get_window_bounds(ref_B, peak_idx_B, N)
+            
+            window_data_B = data_B[start_B:end_B, :]
+            window_ref_B = ref_B[start_B:end_B]
+            
+            pearson_B = calc_pearson(window_data_B, window_ref_B)
+            amp_ratio_B = np.ptp(window_data_B, axis=0) / np.ptp(window_ref_B)
+            
+            mask_B_corr = pearson_B < threshold_corr
+            mask_B_amp = np.abs(1.0 - amp_ratio_B) > amp_tolerance
+            mask_B = mask_B_corr | mask_B_amp
             
             # ---------------------------------------------------------
             # 2. Check Channel A (Moves in time)
@@ -1080,11 +1189,19 @@ class THzExp:
                     shifted_A[:, j] = column_data
                     
             ref_A = np.median(shifted_A, axis=1)
-            mse_A = np.mean((shifted_A - ref_A[:, np.newaxis])**2, axis=0)
             
-            med_mse_A = np.median(mse_A)
-            std_mse_A = np.std(mse_A)
-            mask_A = mse_A > (med_mse_A + threshold_sigma * std_mse_A)
+            peak_idx_A = np.argmax(np.abs(ref_A))
+            start_A, end_A = get_window_bounds(ref_A, peak_idx_A, N)
+            
+            window_data_A = shifted_A[start_A:end_A, :]
+            window_ref_A = ref_A[start_A:end_A]
+            
+            pearson_A = calc_pearson(window_data_A, window_ref_A)
+            amp_ratio_A = np.ptp(window_data_A, axis=0) / np.ptp(window_ref_A)
+            
+            mask_A_corr = pearson_A < threshold_corr
+            mask_A_amp = np.abs(1.0 - amp_ratio_A) > amp_tolerance * A_amp_tol_factor
+            mask_A = mask_A_corr | mask_A_amp
             
             # ---------------------------------------------------------
             # 3. Combine, classify, and print
@@ -1092,19 +1209,32 @@ class THzExp:
             flip_indices = []
             flip_types = []
             
+            # Helper to format the reason for failure
+            def get_reason(mask_corr, mask_amp, corr_val, amp_val):
+                reasons = []
+                if mask_corr: reasons.append(f"Shape (Corr={corr_val:.3f})")
+                if mask_amp: reasons.append(f"Amplitude (Ratio={amp_val:.3f})")
+                return " & ".join(reasons)
+
             for i, tau in enumerate(taus):
                 if mask_A[i] and mask_B[i]:
                     flip_indices.append(i)
                     flip_types.append('both')
-                    print(f"Noise found in both channels at tau = {tau} ps")
+                    reason_A = get_reason(mask_A_corr[i], mask_A_amp[i], pearson_A[i], amp_ratio_A[i])
+                    reason_B = get_reason(mask_B_corr[i], mask_B_amp[i], pearson_B[i], amp_ratio_B[i])
+                    print(f"Noise in BOTH at tau = {tau} ps. [A failed: {reason_A}] | [B failed: {reason_B}]")
+                    
                 elif mask_A[i]:
                     flip_indices.append(i)
                     flip_types.append('A')
-                    print(f"Noise found in channel A at tau = {tau} ps")
+                    reason_A = get_reason(mask_A_corr[i], mask_A_amp[i], pearson_A[i], amp_ratio_A[i])
+                    print(f"Noise in A at tau = {tau} ps. [Failed: {reason_A}]")
+                    
                 elif mask_B[i]:
                     flip_indices.append(i)
                     flip_types.append('B')
-                    print(f"Noise found in channel B at tau = {tau} ps")
+                    reason_B = get_reason(mask_B_corr[i], mask_B_amp[i], pearson_B[i], amp_ratio_B[i])
+                    print(f"Noise in B at tau = {tau} ps. [Failed: {reason_B}]")
                     
             return flip_indices, flip_types
 
@@ -1232,10 +1362,10 @@ class THzExp:
     
 
 
-    def check_flip_and_correct(self, tau_index, flip_type):
+    def check_flip_and_correct(self, tau_index, flip_type, N=200):
             """
-            Checks if type 2 correction (analytical) results in a better RMS 
-            for all channels compared to the original noisy data.
+            Checks if type 2 correction (analytical) results in a better MSE 
+            relative to a median reference compared to the original noisy data.
             If it does, it applies type 2. If not, it applies type 1 (averaging).
             
             Parameters
@@ -1244,6 +1374,9 @@ class THzExp:
                 The index of the tau delay where the flip occurs.
             flip_type : str
                 The type of flip detected: 'A', 'B', or 'both'.
+            N : int, optional
+                The number of data points around the peak of the signal to use 
+                for calculating the Mean Squared Error. Default is 200.
 
             Returns
             -------
@@ -1256,55 +1389,101 @@ class THzExp:
             t_step = ts[1] - ts[0]
             tau_current = taus[tau_index]
             
-            # Helper to get stationary RMS for Channel A
-            def get_stationary_rms(df_A, tau_val, column_idx):
-                trace = df_A.iloc[:, column_idx].values
-                shift_indices = int(round(tau_val / t_step))
-                if shift_indices > 0:
-                    shifted = np.roll(trace, shift_indices)
-                    shifted[:shift_indices] = 0
-                elif shift_indices < 0:
-                    shifted = np.roll(trace, shift_indices)
-                    shifted[shift_indices:] = 0
-                else:
-                    shifted = trace
-                return np.std(shifted)
+            # Helper: Get safe window bounds
+            def get_window_bounds(ref_signal, peak_idx, window_size):
+                half_w = window_size // 2
+                start_idx = peak_idx - half_w
+                end_idx = start_idx + window_size
+                
+                if start_idx < 0:
+                    start_idx = 0
+                    end_idx = min(len(ref_signal), window_size)
+                elif end_idx > len(ref_signal):
+                    end_idx = len(ref_signal)
+                    start_idx = max(0, len(ref_signal) - window_size)
+                    
+                return start_idx, end_idx
 
-            # Original RMS (at that tau step)
-            # Channel A must be shifted to stationary frame first
-            rms_orig = {
-                'A': get_stationary_rms(self.A, tau_current, col),
-                'B': np.std(self.B.iloc[:, col].values),
-                'AB': np.std(self.AB.iloc[:, col].values),
-                'NL': np.std(self.NL.iloc[:, col].values)
-            }
+            # ---------------------------------------------------------
+            # 1. Establish Median References & Windows
+            # ---------------------------------------------------------
+            # Channel B (Stationary)
+            data_B = self.B.drop(columns='time').values
+            ref_B = np.median(data_B, axis=1)
+            peak_idx_B = np.argmax(np.abs(ref_B))
+            start_B, end_B = get_window_bounds(ref_B, peak_idx_B, N)
+            window_ref_B = ref_B[start_B:end_B]
+
+            # Channel A (Moves in time)
+            data_A = self.A.drop(columns='time').values
+            shifted_A_full = np.zeros_like(data_A)
+            for j, tau in enumerate(taus):
+                shift_indices = int(round(tau / t_step))
+                column_data = data_A[:, j]
+                if shift_indices > 0:
+                    shifted_A_full[:, j] = np.roll(column_data, shift_indices)
+                    shifted_A_full[:shift_indices, j] = 0 
+                elif shift_indices < 0:
+                    shifted_A_full[:, j] = np.roll(column_data, shift_indices)
+                    shifted_A_full[shift_indices:, j] = 0 
+                else:
+                    shifted_A_full[:, j] = column_data
+                    
+            ref_A = np.median(shifted_A_full, axis=1)
+            peak_idx_A = np.argmax(np.abs(ref_A))
+            start_A, end_A = get_window_bounds(ref_A, peak_idx_A, N)
+            window_ref_A = ref_A[start_A:end_A]
+
+            # Helper: Calculate windowed MSE against the reference
+            def get_windowed_mse(trace, ref_window, start_idx, end_idx, shift_tau=None):
+                if shift_tau is not None:
+                    shift_indices = int(round(shift_tau / t_step))
+                    if shift_indices > 0:
+                        shifted = np.roll(trace, shift_indices)
+                        shifted[:shift_indices] = 0
+                    elif shift_indices < 0:
+                        shifted = np.roll(trace, shift_indices)
+                        shifted[shift_indices:] = 0
+                    else:
+                        shifted = trace
+                    window_trace = shifted[start_idx:end_idx]
+                else:
+                    window_trace = trace[start_idx:end_idx]
+                    
+                return np.mean((window_trace - ref_window)**2)
+
+            # ---------------------------------------------------------
+            # 2. Evaluate Original vs. Type 2 Correction
+            # ---------------------------------------------------------
+            # Original MSE
+            trace_A_orig = self.A.iloc[:, col].values
+            trace_B_orig = self.B.iloc[:, col].values
             
-            # Try Type 2
+            mse_orig_A = get_windowed_mse(trace_A_orig, window_ref_A, start_A, end_A, shift_tau=tau_current)
+            mse_orig_B = get_windowed_mse(trace_B_orig, window_ref_B, start_B, end_B)
+            avg_mse_orig = (mse_orig_A + mse_orig_B) / 2.0
+            
+            # Try Type 2 Correction
             NL2, AB2, A2, B2 = self.correct_flip(tau_index, flip_type, how=2)
             
-            # Type 2 RMS
-            rms_type2 = {
-                'A': get_stationary_rms(A2, tau_current, col),
-                'B': np.std(B2.iloc[:, col].values),
-                'AB': np.std(AB2.iloc[:, col].values),
-                'NL': np.std(NL2.iloc[:, col].values)
-            }
+            # Type 2 MSE
+            trace_A2 = A2.iloc[:, col].values
+            trace_B2 = B2.iloc[:, col].values
             
-            # Improvement check: compare average RMS of A, B, AB
-            avg_rms_orig = (rms_orig['A'] + rms_orig['B'] + rms_orig['AB']) / 3.0
-            avg_rms_type2 = (rms_type2['A'] + rms_type2['B'] + rms_type2['AB']) / 3.0
+            mse_type2_A = get_windowed_mse(trace_A2, window_ref_A, start_A, end_A, shift_tau=tau_current)
+            mse_type2_B = get_windowed_mse(trace_B2, window_ref_B, start_B, end_B)
+            avg_mse_type2 = (mse_type2_A + mse_type2_B) / 2.0
             
-            if avg_rms_type2 < avg_rms_orig:
-                # Type 2 is better
+            # ---------------------------------------------------------
+            # 3. Choose the Best Method
+            # ---------------------------------------------------------
+            if avg_mse_type2 < avg_mse_orig:
+                # Type 2 successfully reduced the error
                 self.NL, self.AB, self.A, self.B = NL2, AB2, A2, B2
                 return 2
             else:
-                # Type 2 didn't help, use Type 1
+                # Type 2 didn't help (or made it worse), fallback to Type 1
                 NL1, AB1, A1, B1 = self.correct_flip(tau_index, flip_type, how=1)
                 self.NL, self.AB, self.A, self.B = NL1, AB1, A1, B1
                 return 1
-
-
-            # print(f"Applied Type 1 correction at tau_index {tau_index}")
-    # def check_flip_correction(self, tau_index, flip_type):
 
