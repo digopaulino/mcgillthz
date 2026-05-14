@@ -33,8 +33,12 @@ st.title("2D THz Spectroscopy Analysis (Interactive)")
 
 # --- INITIALIZE PARAMETER STATES ---
 KEYS_TO_SAVE =[
+    'apply_calibration',
+    't1_min_t', 't1_max_t', 't1_vmax',
+    'tab2_nl_multiplier',
     'fft_window_type', 'fft_min_time', 'fft_max_time', 'fft_pad_p2',
     'leak_tau_min', 'leak_tau_max', 'leak_t_min', 'leak_t_max', 'leak_method',
+    't5_x_max', 't5_y_max',
     'win_w_type', 'win_tukey_alpha', 'win_min_time', 'win_max_time',
     'win_flat_tau_start', 'win_flat_tau_end', 'win_min_tau', 'win_max_tau',
     'win_sub_baseline', 'win_t_base_min', 'win_t_base_max',
@@ -44,6 +48,11 @@ KEYS_TO_SAVE =[
 ]
 
 static_defaults = {
+    'apply_calibration': True,
+    't1_min_t': -9.0,
+    't1_max_t': 10.0,
+    't1_vmax': 0.1,
+    'tab2_nl_multiplier': 1.0,
     'fft_window_type': 'hann',
     'fft_min_time': -6.0,
     'fft_max_time': 6.0,
@@ -53,6 +62,8 @@ static_defaults = {
     'leak_t_min': -7.0,
     'leak_t_max': -1.0,
     'leak_method': 'Fit',
+    't5_x_max': 3.0,
+    't5_y_max': 2.0,
     'win_w_type': 'tukey',
     'win_tukey_alpha': 0.5,
     'win_min_time': -9.0,
@@ -87,6 +98,8 @@ if 'fft_ref_B' not in st.session_state: st.session_state.fft_ref_B = None
 
 if 'cs_lines' not in st.session_state: st.session_state.cs_lines =[]
 if 't7_cs_taus' not in st.session_state: st.session_state.t7_cs_taus =[]
+if 't7_cs_vts' not in st.session_state: st.session_state.t7_cs_vts =[]
+if 't1_fig' not in st.session_state: st.session_state.t1_fig = None
 
 # --- HELPER FUNCTIONS ---
 def select_file(title="Select a 2D Data File"):
@@ -207,10 +220,10 @@ def plotly_2x2_grid(scan, title, min_t=None, max_t=None, vmax=0.1):
 def plotly_spectrum(data_B, fft_B, data_A, fft_A, tau_val, uirevision, log_scale_y, max_freq, ref_data_B=None, ref_fft_B=None, ref_data_A=None, ref_fft_A=None):
     fig = make_subplots(rows=1, cols=2, subplot_titles=[f"Time Domain (τ = {tau_val} ps)", f"Spectrum (τ = {tau_val} ps)"])
     
-    fig.add_trace(go.Scatter(x=data_B[0], y=data_B[1], name='Sample B', line=dict(color='blue')), row=1, col=1)
-    fig.add_trace(go.Scatter(x=fft_B[0], y=fft_B[1], name='Sample B FFT', line=dict(color='blue'), showlegend=False), row=1, col=2)
-    fig.add_trace(go.Scatter(x=data_A[0], y=data_A[1], name='Sample A', line=dict(color='red')), row=1, col=1)
-    fig.add_trace(go.Scatter(x=fft_A[0], y=fft_A[1], name='Sample A FFT', line=dict(color='red'), showlegend=False), row=1, col=2)
+    fig.add_trace(go.Scatter(x=data_B[0], y=data_B[1], name='THz B', line=dict(color='blue')), row=1, col=1)
+    fig.add_trace(go.Scatter(x=fft_B[0], y=fft_B[1], name='THz B FFT', line=dict(color='blue'), showlegend=False), row=1, col=2)
+    fig.add_trace(go.Scatter(x=data_A[0], y=data_A[1], name='THz A', line=dict(color='red')), row=1, col=1)
+    fig.add_trace(go.Scatter(x=fft_A[0], y=fft_A[1], name='THz A FFT', line=dict(color='red'), showlegend=False), row=1, col=2)
 
     if ref_data_B is not None and ref_fft_B is not None:
         fig.add_trace(go.Scatter(x=ref_data_B[0], y=ref_data_B[1], name='Ref B', line=dict(color='blue', dash='dash')), row=1, col=1)
@@ -226,6 +239,29 @@ def plotly_spectrum(data_B, fft_B, data_A, fft_A, tau_val, uirevision, log_scale
     # If Zoom is NOT locked, force the default ranges. Otherwise, let frontend memory handle it!
     if uirevision != "fixed":
         fig.update_xaxes(range=[ np.min(data_B[0]), np.max(data_B[0]) ], row=1, col=1, showgrid=True)
+        fig.update_xaxes(range=[0, max_freq], row=1, col=2, showgrid=True)
+        fig.update_yaxes(title_text="FFT Amplitude (a.u.)", type="log" if log_scale_y else "linear", row=1, col=2)
+    else:
+        fig.update_yaxes(title_text="FFT Amplitude (a.u.)", row=1, col=2)
+    
+    fig.update_layout(height=450, hovermode="x unified", uirevision=uirevision, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
+    return fig
+
+def plotly_spectrum_extra(data_AB, fft_AB, data_NL, fft_NL, tau_val, uirevision, log_scale_y, max_freq, nl_mult=1.0):
+    nl_label = f"NL x {nl_mult:.1f}" if nl_mult != 1.0 else "NL"
+    fig = make_subplots(rows=1, cols=2, subplot_titles=[f"AB & {nl_label} Time Domain (τ = {tau_val} ps)", f"AB & {nl_label} Spectrum (τ = {tau_val} ps)"])
+    
+    fig.add_trace(go.Scatter(x=data_AB[0], y=data_AB[1], name='AB', line=dict(color='black')), row=1, col=1)
+    fig.add_trace(go.Scatter(x=fft_AB[0], y=fft_AB[1], name='AB FFT', line=dict(color='black'), showlegend=False), row=1, col=2)
+    fig.add_trace(go.Scatter(x=data_NL[0], y=data_NL[1], name=nl_label, line=dict(color='grey')), row=1, col=1)
+    fig.add_trace(go.Scatter(x=fft_NL[0], y=fft_NL[1], name=f'{nl_label} FFT', line=dict(color='grey'), showlegend=False), row=1, col=2)
+
+    fig.update_xaxes(title_text="Time (ps)", row=1, col=1)
+    fig.update_yaxes(title_text="Electric Field (a.u.)", row=1, col=1)
+    fig.update_xaxes(title_text="Frequency (THz)", row=1, col=2)
+    
+    if uirevision != "fixed":
+        fig.update_xaxes(range=[ np.min(data_AB[0]), np.max(data_AB[0]) ], row=1, col=1, showgrid=True)
         fig.update_xaxes(range=[0, max_freq], row=1, col=2, showgrid=True)
         fig.update_yaxes(title_text="FFT Amplitude (a.u.)", type="log" if log_scale_y else "linear", row=1, col=2)
     else:
@@ -390,54 +426,113 @@ def plotly_time_freq_map(fft_df, title, cmap, log_scale=False, value_to_plot='Am
     fig.update_xaxes(range=[0, x_max])
     return fig
 
-def plotly_cross_sections(scan, z_comp, cs_lines, x_axis_type, y_axis_type):
+def plotly_cross_sections_generic(x_axis, y_axis, z_comp, cs_lines, x_axis_type, y_axis_type, x_max_limit=None):
+    """
+    Generic cross-section plotter for any 2D complex data.
+    x_axis: 1D array of x coordinates (e.g. freq_t)
+    y_axis: 1D array of y coordinates (e.g. freq_tau or tau)
+    """
     fig = go.Figure()
     if not cs_lines:
-        fig.update_layout(title="No lines added. Use controls to add a cross section.", template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
+        fig.update_layout(title="No lines added.", template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
         return fig
-        
-    interp_r = RegularGridInterpolator((scan.freq_tau, scan.freq_t), np.real(z_comp), bounds_error=False, fill_value=np.nan)
-    interp_i = RegularGridInterpolator((scan.freq_tau, scan.freq_t), np.imag(z_comp), bounds_error=False, fill_value=np.nan)
 
-    t_min, t_max = 0.0, min(3.0, scan.freq_t.max())
-    tau_min, tau_max = scan.freq_tau.min(), scan.freq_tau.max()
-    
+    interp_r = RegularGridInterpolator((y_axis, x_axis), np.real(z_comp), bounds_error=False, fill_value=np.nan)
+    interp_i = RegularGridInterpolator((y_axis, x_axis), np.imag(z_comp), bounds_error=False, fill_value=np.nan)
+
+    x_min, x_max_data = x_axis.min(), x_axis.max()
+    if x_max_limit is not None: x_max_data = min(x_max_data, x_max_limit)
+    y_min, y_max = y_axis.min(), y_axis.max()
+
     for line in cs_lines:
         is_vert = line.get('is_vertical', False)
-        if is_vert and x_axis_type == "Probe Frequency (ν_t)": continue
-            
+        
         if is_vert:
-            vtau_arr = np.linspace(tau_min, tau_max, 500)
-            vt_arr = np.full_like(vtau_arr, line['x_val'])
+            v_y_arr = np.linspace(y_min, y_max, 500)
+            v_x_arr = np.full_like(v_y_arr, line['x_val'])
         else:
-            vt_full = np.linspace(t_min, t_max, 500)
-            vtau_full = line['m'] * vt_full + line['b']
-            mask = (vtau_full >= tau_min) & (vtau_full <= tau_max)
+            v_x_full = np.linspace(x_min, x_max_data, 500)
+            v_y_full = line['m'] * v_x_full + line['b']
+            mask = (v_y_full >= y_min) & (v_y_full <= y_max)
             if not np.any(mask): continue
-            vt_arr = vt_full[mask]
-            vtau_arr = vtau_full[mask]
-        
-        pts = np.column_stack((vtau_arr, vt_arr))
-        z_r = interp_r(pts)
-        z_i = interp_i(pts)
-        z_comp = z_r + 1j * z_i
-        
-        if y_axis_type == 'Amplitude': y_vals = np.abs(z_comp)
-        elif y_axis_type == 'Real': y_vals = np.real(z_comp)
-        elif y_axis_type == 'Imaginary': y_vals = np.imag(z_comp)
-        elif y_axis_type == 'Phase': y_vals = np.angle(z_comp)
-        
-        if x_axis_type == "Probe Frequency (ν_t)":
-            x_vals, x_label = vt_arr, "Probe Frequency ν_t (THz)"
+            v_x_arr = v_x_full[mask]
+            v_y_arr = v_y_full[mask]
+
+        pts = np.column_stack((v_y_arr, v_x_arr))
+        z_line = interp_r(pts) + 1j * interp_i(pts)
+
+        if y_axis_type == 'Amplitude': y_vals = np.abs(z_line)
+        elif y_axis_type == 'Real': y_vals = np.real(z_line)
+        elif y_axis_type == 'Imaginary': y_vals = np.imag(z_line)
+        elif y_axis_type == 'Phase': y_vals = np.angle(z_line)
+
+        if "Probe" in x_axis_type:
+            plot_x, x_lbl = v_x_arr, x_axis_type
         else:
-            x_vals, x_label = vtau_arr, "Excitation Frequency ν_τ (THz)"
-            
-        fig.add_trace(go.Scatter(x=x_vals, y=y_vals, name=line['name'], line=dict(color=line['color'], width=2)))
-        
+            plot_x, x_lbl = v_y_arr, x_axis_type
+
+        fig.add_trace(go.Scatter(x=plot_x, y=y_vals, name=line['name'], line=dict(color=line['color'], width=2)))
+
     fig.update_xaxes(showgrid=True, gridcolor='lightgray', gridwidth=1)
-    fig.update_layout(title=f"1D Cross Sections ({y_axis_type})", xaxis_title=x_label, yaxis_title=f"{y_axis_type} (a.u.)", height=450, template="plotly_white", 
+    fig.update_layout(title=f"1D Cross Sections ({y_axis_type})", xaxis_title=x_lbl, yaxis_title=f"{y_axis_type} (a.u.)", height=450, template="plotly_white", 
                       hovermode="x unified", margin=dict(l=0, r=0, t=40, b=0))
     return fig
+
+def plotly_cross_sections(scan, z_comp, cs_lines, x_axis_type, y_axis_type):
+    # Backward compatibility wrapper for Tab 6
+    return plotly_cross_sections_generic(scan.freq_t, scan.freq_tau, z_comp, cs_lines, x_axis_type, y_axis_type, x_max_limit=3.0)
+
+
+def get_interactions(chi_id, nuA, nuB, label_prefix, color):
+    # Wave-mixing mapping
+    mapping = {
+        "chi2": [(1, 1), (1, -1)],
+        "chi3": [(2, 1), (2, -1), (1, 2), (1, -2), (1, 0), (0, 1)],
+        "chi4": [(3, 1), (3, -1), (2, 2), (2, -2), (2, 0), (0, 2), (1, 2), (1, -1), (0, 0)],
+        "chi5": [(4, 1), (4, -1), (3, 2), (3, -2), (2, 3), (2, -3), (2, 1), (2, -1), (1, 0), (0, 1)],
+        "chi7": [(6, 1), (6, -1), (5, 2), (5, -2), (4, 3), (4, -3), (3, 4), (3, -4), (2, 5), (2, -5), (1, 6), (1, -6)]
+    }
+    # Self-interacting terms
+    self_mapping = {
+        "chi2": [(2, 0), (0, 2), (0, 0)],
+        "chi3": [(3, 0), (0, 3)],
+        "chi4": [(4, 0), (0, 4)],
+        "chi5": [(5, 0), (0, 5), (3, 0), (0, 3)]
+    }
+
+    pairs = mapping.get(chi_id, [])
+    self_pairs = self_mapping.get(chi_id, [])
+
+    interactions = []
+    # Combine wave-mixing and self-interacting terms
+    for cA, cB in pairs + self_pairs:
+        symbol = 'circle' if (cA, cB) in self_pairs else 'x'
+        x = cA * nuA + cB * nuB
+        y = cA * nuA
+
+        if x < 0:
+            x = -x
+            y = -y
+            m_cA, m_cB = -cA, -cB
+        else:
+            m_cA, m_cB = cA, cB
+
+        label_parts = []
+        if m_cA != 0:
+            sign = "+" if m_cA > 0 else "-"
+            val = abs(m_cA) if abs(m_cA) > 1 else ""
+            label_parts.append(f"{sign}{val}ν_A")
+        if m_cB != 0:
+            sign = "+" if m_cB > 0 else "-"
+            val = abs(m_cB) if abs(m_cB) > 1 else ""
+            label_parts.append(f"{sign}{val}ν_B")
+
+        label = " ".join(label_parts)
+        if label.startswith("+"): label = label[1:]
+        if not label: label = "0"
+
+        interactions.append({'x': x, 'y': y, 'label': f"{label_prefix}: {label}", 'color': color, 'symbol': symbol})
+    return interactions
 
 # --- LAYOUT: TABS ---
 tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
@@ -475,12 +570,14 @@ with tab1:
         st.text_input("Base Experiment Path", value=st.session_state.base_name, disabled=True)
     
     st.subheader("Grid Plot Parameters")
-    c1, c2, c3 = st.columns(3)
-    min_t = c1.number_input("Min t (ps)", value=-9.0, step=1.0)
-    max_t = c2.number_input("Max t (ps)", value=10.0, step=1.0)
-    vmax_grid = c3.number_input("vmax (NL Plot)", value=0.1, step=0.01)
+    c1, c2, c3, c4 = st.columns(4)
+    st.session_state['t1_min_t'] = c1.number_input("Min t (ps)", value=float(st.session_state['t1_min_t']), step=1.0)
+    st.session_state['t1_max_t'] = c2.number_input("Max t (ps)", value=float(st.session_state['t1_max_t']), step=1.0)
+    st.session_state['t1_vmax'] = c3.number_input("vmax (NL Plot)", value=float(st.session_state['t1_vmax']), step=0.01)
+    st.session_state['apply_calibration'] = c4.checkbox("Apply Calibration File", value=st.session_state['apply_calibration'], help="If true, will look for calibration.csv in the data directory.")
     
-    if st.button("Load and Plot Grid", type="primary", width="stretch"):
+    col_load, col_plot = st.columns(2)
+    if col_load.button("Load Data", type="primary", width="stretch"):
         if not st.session_state.base_name:
             st.error("Please select a valid base file path first.")
         else:
@@ -489,11 +586,15 @@ with tab1:
             config_path = os.path.join(base_dir, "analysis_config.json")
             
             with st.spinner("Loading data..."):
-                if os.path.exists(calib_path):
-                    st.success(f"Calibration file found: `{calib_path}`")
+                use_calib = st.session_state['apply_calibration'] and os.path.exists(calib_path)
+                if use_calib:
+                    st.success(f"Calibration file found and applied: `{calib_path}`")
                     scan = THzExp(st.session_state.base_name, calibration_file=calib_path)
                 else:
-                    st.warning("No calibration.csv found in directory. Proceeding without calibration.")
+                    if st.session_state['apply_calibration']:
+                        st.warning("No calibration.csv found in directory. Proceeding without calibration.")
+                    else:
+                        st.info("Proceeding without calibration (disabled by user).")
                     scan = THzExp(st.session_state.base_name, calibration_file=None)
                 st.session_state.scan = scan
 
@@ -536,10 +637,21 @@ with tab1:
                     
                     st.info("No config found. Dynamic defaults applied from dataset.")
                 
+                # Clear previous plot on new load
+                st.session_state.t1_fig = None
+                st.rerun()
+
+    if col_plot.button("Plot Grid", type="secondary", width="stretch"):
+        if st.session_state.scan is None:
+            st.error("Please load data first.")
+        else:
             with st.spinner("Rendering Interactive Grid..."):
-                fig = plotly_2x2_grid(scan, title=os.path.basename(st.session_state.base_name), 
-                                      min_t=min_t, max_t=max_t, vmax=vmax_grid)
-                st.plotly_chart(fig, width="stretch")
+                st.session_state.t1_fig = plotly_2x2_grid(st.session_state.scan, title=os.path.basename(st.session_state.base_name), 
+                                      min_t=st.session_state.t1_min_t, max_t=st.session_state.t1_max_t, vmax=st.session_state.t1_vmax)
+                st.rerun()
+
+    if st.session_state.t1_fig is not None:
+        st.plotly_chart(st.session_state.t1_fig, width="stretch")
 
 # ==========================================
 # TAB 2: Individual FFTs & TDS
@@ -567,7 +679,9 @@ with tab2:
             st.text_input("Reference Path", value=st.session_state.ref_base_name, disabled=True)
 
         if st.session_state.ref_base_name:
-            is_reflection = st.checkbox("Measurement is Reflection Geometry", value=False, key="tds_is_reflection")
+            c_tds1, c_tds2 = st.columns(2)
+            plot_ref = c_tds1.checkbox("Plot Reference Scan", value=True, key="tds_plot_ref")
+            is_reflection = c_tds2.checkbox("Measurement is Reflection Geometry", value=False, key="tds_is_reflection")
             st.session_state['tds_fit_range'] = st.slider(
                 "Phase Unwrapping Fit Range (THz)", 
                 min_value=0.0, max_value=6.0, value=(0.4, 1.0), step=0.1,
@@ -600,16 +714,27 @@ with tab2:
                                            min_time=st.session_state['fft_min_time'], 
                                            max_time=st.session_state['fft_max_time'], 
                                            pad_power2=st.session_state['fft_pad_p2'])
+                fft_AB, _ = do_fft_all_taus(scan.AB, window=w_type_backend, 
+                                           min_time=st.session_state['fft_min_time'], 
+                                           max_time=st.session_state['fft_max_time'], 
+                                           pad_power2=st.session_state['fft_pad_p2'])
+                fft_NL, _ = do_fft_all_taus(scan.NL, window=w_type_backend, 
+                                           min_time=st.session_state['fft_min_time'], 
+                                           max_time=st.session_state['fft_max_time'], 
+                                           pad_power2=st.session_state['fft_pad_p2'])
                 st.session_state.fft_A = fft_A
                 st.session_state.fft_B = fft_B
+                st.session_state.fft_AB = fft_AB
+                st.session_state.fft_NL = fft_NL
 
                 # Compute Reference FFTs
                 if st.session_state.ref_base_name:
                     base_dir = os.path.dirname(st.session_state.ref_base_name)
                     calib_path = os.path.join(base_dir, "calibration.csv")
-                    has_calib = os.path.exists(calib_path)
-                    
-                    ref_scan = THzExp(st.session_state.ref_base_name, calibration_file=calib_path if has_calib else None, shift_times=True)
+                    use_calib_ref = st.session_state['apply_calibration'] and os.path.exists(calib_path)
+
+                    ref_scan = THzExp(st.session_state.ref_base_name, calibration_file=calib_path if use_calib_ref else None, shift_times=True)
+
                     ref_fft_A, _ = do_fft_all_taus(ref_scan.A, window=w_type_backend, 
                                             min_time=st.session_state['fft_min_time'], 
                                             max_time=st.session_state['fft_max_time'], 
@@ -629,10 +754,12 @@ with tab2:
             scan = st.session_state.scan
             taus = scan.A.columns[1:].astype(float)
             
-            c_opts1, c_opts2, c_opts3 = st.columns(3)
+            c_opts1, c_opts2, c_opts3, c_opts4 = st.columns(4)
             fixed_zoom = c_opts1.checkbox("🔒 Keep Zoom/Pan fixed when sliding", value=False)
             log_scale_y = c_opts2.checkbox("Show FFT Spectra in Log Scale", value=True, key="tab2_log_y")
             max_freq_tab2 = c_opts3.number_input("Max Frequency (THz)", value=4.0, step=0.5, key="tab2_max_f")
+            nl_mult = c_opts4.number_input("NL Plot Multiplier", value=float(st.session_state['tab2_nl_multiplier']), step=1.0, key="tab2_nl_multiplier_input")
+            st.session_state['tab2_nl_multiplier'] = nl_mult
             
             selected_tau = st.select_slider("Select Excitation Delay τ (ps)", options=taus, value=taus[0], key="tab2_tau")
             col_match =[c for c in scan.A.columns[1:] if abs(float(c) - selected_tau) < 1e-5][0]
@@ -650,14 +777,25 @@ with tab2:
                                            max_time=st.session_state['fft_max_time'], 
                                            pad_power2=st.session_state['fft_pad_p2'])
 
+            data_AB_arr = np.array([scan.AB['time'], scan.AB[col_match]])
+            # Apply multiplier here
+            data_NL_arr = np.array([scan.NL['time'], scan.NL[col_match] * nl_mult])
+            
+            fft_AB_arr = do_fft(data_AB_arr, window=w_type_backend, 
+                                           min_time=st.session_state['fft_min_time'], 
+                                           max_time=st.session_state['fft_max_time'], 
+                                           pad_power2=st.session_state['fft_pad_p2'])
+            fft_NL_arr = do_fft(data_NL_arr, window=w_type_backend, 
+                                           min_time=st.session_state['fft_min_time'], 
+                                           max_time=st.session_state['fft_max_time'], 
+                                           pad_power2=st.session_state['fft_pad_p2'])
+
             ref_data_B_arr = None; ref_fft_B_arr = None
             ref_data_A_arr = None; ref_fft_A_arr = None
             
             if st.session_state.ref_scan is not None:
                 r_scan = st.session_state.ref_scan
                 ref_col = r_scan.A.columns[1]
-
-
 
                 ref_data_B_arr = np.array([r_scan.B['time'] - np.min(r_scan.B['time']) + np.min(scan.B['time']), r_scan.B[ref_col]])
                 ref_data_A_arr = np.array([r_scan.A['time'] - np.min(r_scan.A['time']) + np.min(scan.A['time']), r_scan.A[ref_col]])
@@ -674,14 +812,21 @@ with tab2:
                                            max_time=st.session_state['fft_max_time'], 
                                            pad_power2=st.session_state['fft_pad_p2'])
                 
-                
             uirev_val = "fixed" if fixed_zoom else str(selected_tau)
             
             # --- 1D Time & Spectrum Plots ---
+            # Respect the "Plot Reference Scan" toggle
+            r_dA, r_fA = (ref_data_A_arr, ref_fft_A_arr) if st.session_state.get("tds_plot_ref", True) else (None, None)
+            r_dB, r_fB = (ref_data_B_arr, ref_fft_B_arr) if st.session_state.get("tds_plot_ref", True) else (None, None)
+
             fig_spec = plotly_spectrum(data_B_arr, fft_B_arr, data_A_arr, fft_A_arr, selected_tau, uirev_val, log_scale_y, max_freq_tab2,
-                                       ref_data_B=ref_data_B_arr, ref_fft_B=ref_fft_B_arr, 
-                                       ref_data_A=ref_data_A_arr, ref_fft_A=ref_fft_A_arr)
+                                       ref_data_B=r_dB, ref_fft_B=r_fB, 
+                                       ref_data_A=r_dA, ref_fft_A=r_fA)
             st.plotly_chart(fig_spec, width="stretch", key="tab2_spectrum_plot")
+
+            # Plot AB and NL channels below A and B
+            fig_spec_extra = plotly_spectrum_extra(data_AB_arr, fft_AB_arr, data_NL_arr, fft_NL_arr, selected_tau, uirev_val, log_scale_y, max_freq_tab2, nl_mult=nl_mult)
+            st.plotly_chart(fig_spec_extra, width="stretch", key="tab2_spectrum_plot_extra")
 
             # --- THz-TDS Transmission Plot ---
             if st.session_state.ref_scan is not None:
@@ -823,10 +968,10 @@ with tab4:
         
         st.subheader("Excitation Delay (τ) Parameters")
         c5, c6, c7, c8 = st.columns(4)
-        st.session_state['win_flat_tau_start'] = c5.number_input("flat_tau_start", value=float(st.session_state['win_flat_tau_start']))
-        st.session_state['win_flat_tau_end'] = c6.number_input("flat_tau_end", value=float(st.session_state['win_flat_tau_end']))
-        st.session_state['win_min_tau'] = c7.number_input("min_tau", value=float(st.session_state['win_min_tau']))
-        st.session_state['win_max_tau'] = c8.number_input("max_tau", value=float(st.session_state['win_max_tau']))
+        st.session_state['win_min_tau'] = c5.number_input("Minimum τ", value=float(st.session_state['win_min_tau']))
+        st.session_state['win_flat_tau_start'] = c6.number_input("Flat τ window start", value=float(st.session_state['win_flat_tau_start']))
+        st.session_state['win_flat_tau_end'] = c7.number_input("Flat τ window end", value=float(st.session_state['win_flat_tau_end']))
+        st.session_state['win_max_tau'] = c8.number_input("Maximum τ", value=float(st.session_state['win_max_tau']))
 
         st.subheader("Baseline Subtraction")
         cb1, cb2, cb3 = st.columns([2, 1.5, 1.5])
@@ -892,7 +1037,11 @@ with tab5:
             st.divider()
             st.subheader("Plotting Mode")
             value_to_plot = st.selectbox("Plot Value", options=['Amplitude', 'Real', 'Imaginary', 'Phase'], key="tab5_vtoplot")
-            max_p_freq = st.number_input("Max Probe Freq (THz)", value=3.0, step=0.5, key="t5_x_max")
+            c_pfx, c_pfy = st.columns(2)
+            max_p_freq = c_pfx.number_input("Max Probe Freq (THz)", value=float(st.session_state['t5_x_max']), step=0.5, key="t5_x_max_input")
+            max_e_freq = c_pfy.number_input("Max Excitation Freq (THz)", value=float(st.session_state['t5_y_max']), step=0.5, key="t5_y_max_input")
+            st.session_state['t5_x_max'] = max_p_freq
+            st.session_state['t5_y_max'] = max_e_freq
             
             cmap_list =['jet', 'magma', 'viridis', 'cividis', 'inferno', 'blackbody', 'bwr', 'icefire']
             if value_to_plot in['Real', 'Imaginary']: default_cmap = 'bwr'
@@ -977,7 +1126,7 @@ with tab5:
                 
                 max_2d = float(np.nanmax(np.abs(z_2d))) if not np.isnan(np.nanmax(z_2d)) else 1.0
                 min_2d_def = -max_2d if (value_to_plot in['Real', 'Imaginary', 'Phase'] and not log_scale) else float(np.nanmin(z_2d))
-                max_exc_freq_val = float(scan.freq_tau.max())
+                max_exc_freq_val = st.session_state['t5_y_max']
 
                 c_p1, c_s1 = st.columns([8.5, 1.5])
                 with c_s1:
@@ -988,8 +1137,7 @@ with tab5:
                                         vmin=vmin_2d, vmax=vmax_2d, cmap=cmap_2d, 
                                         log_scale=log_scale, value_to_plot=value_to_plot, plot_guidelines=True,
                                         x_max=max_p_freq, y_max=max_exc_freq_val)
-                    st.plotly_chart(fig_2d, width="stretch")
-                
+                    st.plotly_chart(fig_2d, width="stretch")                
                 if hasattr(scan, 'ft_1d_df') and scan.ft_1d_df is not None:
                     temp_df = scan.ft_1d_df.copy()
                     
@@ -1153,25 +1301,68 @@ with tab6:
                                         vmin=cs_vmin, vmax=cs_vmax, cmap=cs_cmap, 
                                         log_scale=False, value_to_plot=cs_y_axis, 
                                         plot_guidelines=False, cs_lines=st.session_state.cs_lines,
-                                        x_max=3.0, y_max=float(scan.freq_tau.max()))
+                                        x_max=3.0, y_max=st.session_state['t5_y_max'])
                 st.plotly_chart(fig_2d_cs, width="stretch")
             
             st.divider()
             fig_1d_cs = plotly_cross_sections(scan, z_comp_cs, st.session_state.cs_lines, cs_x_axis, cs_y_axis)
             st.plotly_chart(fig_1d_cs, width="stretch")
 
+            # --- EXPORT DATA (Cross Sections) ---
+            if st.session_state.cs_lines:
+                export_dict = {}
+                interp_r = RegularGridInterpolator((scan.freq_tau, scan.freq_t), np.real(z_comp_cs), bounds_error=False, fill_value=np.nan)
+                interp_i = RegularGridInterpolator((scan.freq_tau, scan.freq_t), np.imag(z_comp_cs), bounds_error=False, fill_value=np.nan)
+                t_min, t_max = 0.0, min(3.0, scan.freq_t.max())
+                tau_min, tau_max = scan.freq_tau.min(), scan.freq_tau.max()
+
+                for i, line in enumerate(st.session_state.cs_lines):
+                    is_vert = line.get('is_vertical', False)
+                    if is_vert and cs_x_axis == "Probe Frequency (ν_t)": continue
+                    
+                    if is_vert:
+                        vtau_arr = np.linspace(tau_min, tau_max, 500)
+                        vt_arr = np.full_like(vtau_arr, line['x_val'])
+                    else:
+                        vt_full = np.linspace(t_min, t_max, 500)
+                        vtau_full = line['m'] * vt_full + line['b']
+                        mask = (vtau_full >= tau_min) & (vtau_full <= tau_max)
+                        if not np.any(mask): continue
+                        vt_arr = vt_full[mask]
+                        vtau_arr = vtau_full[mask]
+
+                    pts = np.column_stack((vtau_arr, vt_arr))
+                    z_line = interp_r(pts) + 1j * interp_i(pts)
+                    
+                    if cs_y_axis == 'Amplitude': y_vals = np.abs(z_line)
+                    elif cs_y_axis == 'Real': y_vals = np.real(z_line)
+                    elif cs_y_axis == 'Imaginary': y_vals = np.imag(z_line)
+                    elif cs_y_axis == 'Phase': y_vals = np.angle(z_line)
+
+                    x_vals = vt_arr if cs_x_axis == "Probe Frequency (ν_t)" else vtau_arr
+                    x_lbl = "vt (THz)" if cs_x_axis == "Probe Frequency (ν_t)" else "vtau (THz)"
+                    
+                    export_dict[f"{line['name']}_{x_lbl}"] = pd.Series(x_vals)
+                    export_dict[f"{line['name']}_{cs_y_axis}"] = pd.Series(y_vals)
+                
+                if export_dict:
+                    csv_cs = pd.DataFrame(export_dict).to_csv(index=False)
+                    c_exp1, c_exp2, _ = st.columns([1.2, 1.2, 4])
+                    c_exp1.download_button("💾 Save as CSV", csv_cs, f"CrossSections_{cs_y_axis}.csv", "text/csv", use_container_width=True)
+                    with c_exp2:
+                        with st.popover("📋 Copy Data"):
+                            st.code(csv_cs, language="text")
+
+
 # ==========================================
 # TAB 7: 2D Gaussian Filter
 # ==========================================
 with tab7:
-    if 't7_cs_taus' not in st.session_state: 
-        st.session_state.t7_cs_taus =[]
-
     st.header("7. 2D Gaussian Filter")
     if st.session_state.scan is None or getattr(st.session_state.scan, 'ft_data', None) is None:
         st.info("Please compute the 2D FFT in Tab 5 first.")
     else:
-        col_controls, col_plot = st.columns([1, 5])
+        col_controls, col_plot = st.columns([1, 4])
         
         with col_controls:
             st.subheader("Time-Freq FFT Parameters")
@@ -1194,40 +1385,55 @@ with tab7:
             st.divider()
             st.subheader("Time-Freq Cross Sections")
             if hasattr(st.session_state.scan, 'filtered_tf_df') and st.session_state.scan.filtered_tf_df is not None:
-                taus_t7 = st.session_state.scan.filtered_tf_df.columns[1:].astype(float)
-                tau_sel = st.select_slider("Select Delay τ (ps)", options=taus_t7, key="t7_cs_tau_sel")
-                
-                # Color Selection
                 color_map = {
                     'Blue': '#1f77b4', 'Orange': '#ff7f0e', 'Green': '#2ca02c', 'Red': '#d62728', 
                     'Purple': '#9467bd', 'Brown': '#8c564b', 'Pink': '#e377c2', 'Gray': '#7f7f7f', 
                     'Black': 'black', 'White': 'white'
                 }
-                color_name = st.selectbox("Line Color", options=list(color_map.keys()), key="t7_cs_color")
+                taus_t7 = st.session_state.scan.filtered_tf_df.columns[1:].astype(float)
                 
-                if st.button("➕ Add τ Slice", width="stretch", key="add_t7_cs"):
-                    # Check if tau is already added to avoid exact duplicates
-                    if not any(isinstance(d, dict) and abs(d['tau'] - tau_sel) < 1e-5 for d in st.session_state.t7_cs_taus):
-                        st.session_state.t7_cs_taus.append({'tau': tau_sel, 'color': color_map[color_name]})
+                # --- HORIZONTAL SLICES (Constant Delay) ---
+                st.markdown("**Add Horizontal Slice (Constant τ)**")
+                tau_sel = st.select_slider("Select Delay τ (ps)", options=taus_t7, key="t7_cs_tau_sel")
+                c_tau_col, c_tau_btn = st.columns([2, 1])
+                tau_color_name = c_tau_col.selectbox("Color", options=list(color_map.keys()), key="t7_tau_color", label_visibility="collapsed")
+                if c_tau_btn.button("➕ Add", key="add_t7_tau"):
+                    if not any(isinstance(d, dict) and abs(d.get('tau', -999) - tau_sel) < 1e-5 for d in st.session_state.t7_cs_taus):
+                        st.session_state.t7_cs_taus.append({'tau': tau_sel, 'color': color_map[tau_color_name]})
                         st.rerun()
-                
+
+                # --- VERTICAL SLICES (Constant Frequency) ---
+                st.markdown("**Add Vertical Slice (Constant ν_t)**")
+                vt_sel = st.number_input("Input Frequency ν_t (THz)", value=1.0, step=0.1, key="t7_cs_vt_sel")
+                c_vt_col, c_vt_btn = st.columns([2, 1])
+                vt_color_name = c_vt_col.selectbox("Color", options=list(color_map.keys()), key="t7_vt_color", label_visibility="collapsed")
+                if c_vt_btn.button("➕ Add", key="add_t7_vt"):
+                    if not any(isinstance(d, dict) and abs(d.get('vt', -999) - vt_sel) < 1e-5 for d in st.session_state.t7_cs_vts):
+                        st.session_state.t7_cs_vts.append({'vt': vt_sel, 'color': color_map[vt_color_name]})
+                        st.rerun()
+
+                st.divider()
                 st.markdown("**Current Slices:**")
-                if not st.session_state.t7_cs_taus:
-                    st.write("No slices added.")
-                else:
-                    for i, item in enumerate(st.session_state.t7_cs_taus):
-                        # Fallback for old session state format
-                        if not isinstance(item, dict):
-                            item = {'tau': item, 'color': '#1f77b4'}
-                            st.session_state.t7_cs_taus[i] = item
-                            
-                        c_name, c_btn = st.columns([3, 1])
-                        c_color = item['color']
-                        t_val = item['tau']
-                        c_name.markdown(f"<span style='color:{c_color}; font-weight:bold;'>■</span> τ = {t_val} ps", unsafe_allow_html=True)
-                        if c_btn.button("X", key=f"rm_t7_cs_{i}"):
-                            st.session_state.t7_cs_taus.pop(i)
-                            st.rerun()
+                
+                # Display Tau slices
+                for i, item in enumerate(st.session_state.t7_cs_taus):
+                    if not isinstance(item, dict):
+                        item = {'tau': item, 'color': '#1f77b4'}
+                        st.session_state.t7_cs_taus[i] = item
+                        
+                    c_name, c_btn = st.columns([3, 1])
+                    c_name.markdown(f"<span style='color:{item['color']}; font-weight:bold;'>■</span> τ = {item['tau']} ps", unsafe_allow_html=True)
+                    if c_btn.button("X", key=f"rm_t7_tau_{i}"):
+                        st.session_state.t7_cs_taus.pop(i)
+                        st.rerun()
+                        
+                # Display Vt slices
+                for i, item in enumerate(st.session_state.t7_cs_vts):
+                    c_name, c_btn = st.columns([3, 1])
+                    c_name.markdown(f"<span style='color:{item['color']}; font-weight:bold;'>■</span> ν_t = {item['vt']:.3f} THz", unsafe_allow_html=True)
+                    if c_btn.button("X", key=f"rm_t7_vt_{i}"):
+                        st.session_state.t7_cs_vts.pop(i)
+                        st.rerun()
             else:
                 st.info("Apply the filter to enable slicing.")
 
@@ -1245,8 +1451,6 @@ with tab7:
         
         with col_plot:
             scan = st.session_state.scan
-            
-            # --- MOVED FILTER PARAMETERS ---
             st.markdown("**2D Gaussian Filter Parameters**")
             c_f1, c_f2, c_f3, c_f4 = st.columns(4)
             st.session_state['gauss_center_t'] = c_f1.number_input("Center Probe Freq (THz)", value=float(st.session_state['gauss_center_t']), step=0.1)
@@ -1256,122 +1460,56 @@ with tab7:
             st.divider()
             
             if compute_filter_btn:
-                with st.spinner("Applying Gaussian Filter and Computing 1D FFT..."):
-                    filtered_df = apply_2d_gaussian_filter(
-                        scan, 
-                        st.session_state['gauss_center_t'], st.session_state['gauss_center_tau'], 
-                        st.session_state['gauss_fwhm_t'], st.session_state['gauss_fwhm_tau']
-                    )
+                with st.spinner("Applying Gaussian Filter and Computing TF Map..."):
+                    filtered_df = apply_2d_gaussian_filter(scan, st.session_state['gauss_center_t'], st.session_state['gauss_center_tau'], st.session_state['gauss_fwhm_t'], st.session_state['gauss_fwhm_tau'])
                     st.session_state.scan.filtered_df = filtered_df
-                    
                     w_type_backend = ('tukey', 0.5) if st.session_state['t7_fft_win'] == 'tukey (alpha=0.5)' else st.session_state['t7_fft_win']
                     pad_p2 = int(st.session_state['t7_fft_pad'])
-                    
-                    t7_1d_amp_df, t7_1d_phase_df = do_fft_all_taus(
-                        filtered_df, window=w_type_backend, 
-                        min_time=st.session_state['t7_fft_min_t'], 
-                        max_time=st.session_state['t7_fft_max_t'], 
-                        pad_power2=pad_p2
-                    )
-                    t7_1d_df = pd.concat([t7_1d_amp_df.iloc[:,0] ,t7_1d_amp_df.iloc[:,1:] * np.exp(-1J*t7_1d_phase_df.iloc[:,1:])  ], axis=1)
+                    t7_1d_amp_df, t7_1d_phase_df = do_fft_all_taus(filtered_df, window=w_type_backend, min_time=st.session_state['t7_fft_min_t'], max_time=st.session_state['t7_fft_max_t'], pad_power2=pad_p2)
+                    t7_1d_df = pd.concat([t7_1d_amp_df.iloc[:,0], t7_1d_amp_df.iloc[:,1:] * np.exp(-1J*t7_1d_phase_df.iloc[:,1:])], axis=1)
                     st.session_state.scan.filtered_tf_df = t7_1d_df
                     
-                    # --- RECALCULATE A & B-PULSE FFT TO MATCH TAB 7 PADDING ---
-                    w_type_backend = ('tukey', 0.5) if st.session_state['t7_fft_win'] == 'tukey (alpha=0.5)' else st.session_state['t7_fft_win']
-                    pad_p2 = int(st.session_state['t7_fft_pad'])
-                    
-                    fft_B_win_amp_df_t7, fft_B_win_phase_df_t7 = do_fft_all_taus(
-                        scan.B, window=w_type_backend, 
-                        min_time=st.session_state['t7_fft_min_t'], 
-                        max_time=st.session_state['t7_fft_max_t'], 
-                        pad_power2=pad_p2
-                    )
-                    fft_B_win_df_t7 = pd.concat([fft_B_win_amp_df_t7.iloc[:,0] ,fft_B_win_amp_df_t7.iloc[:,1:] * np.exp(-1J*fft_B_win_phase_df_t7.iloc[:,1:])  ], axis=1)
-                    st.session_state.scan.fft_B_avg_t7 = fft_B_win_df_t7.drop(columns='freq').values.mean(axis=1)
+                    fft_B_win_amp_df_t7, fft_B_win_phase_df_t7 = do_fft_all_taus(scan.B, window=w_type_backend, min_time=st.session_state['t7_fft_min_t'], max_time=st.session_state['t7_fft_max_t'], pad_power2=pad_p2)
+                    scan.fft_B_avg_t7 = pd.concat([fft_B_win_amp_df_t7.iloc[:,0], fft_B_win_amp_df_t7.iloc[:,1:] * np.exp(-1J*fft_B_win_phase_df_t7.iloc[:,1:])], axis=1).drop(columns='freq').values.mean(axis=1)
+                    fft_A_win_amp_df_t7, fft_A_win_phase_df_t7 = do_fft_all_taus(scan.A, window=w_type_backend, min_time=st.session_state['t7_fft_min_t'], max_time=st.session_state['t7_fft_max_t'], pad_power2=pad_p2)
+                    scan.fft_A_avg_t7 = pd.concat([fft_A_win_amp_df_t7.iloc[:,0], fft_A_win_amp_df_t7.iloc[:,1:] * np.exp(-1J*fft_A_win_phase_df_t7.iloc[:,1:])], axis=1).drop(columns='freq').values.mean(axis=1)
 
-                    fft_A_win_amp_df_t7, fft_A_win_phase_df_t7 = do_fft_all_taus(
-                        scan.A, window=w_type_backend, 
-                        min_time=st.session_state['t7_fft_min_t'], 
-                        max_time=st.session_state['t7_fft_max_t'], 
-                        pad_power2=pad_p2
-                    )
-                    fft_A_win_df_t7 = pd.concat([fft_A_win_amp_df_t7.iloc[:,0] ,fft_A_win_amp_df_t7.iloc[:,1:] * np.exp(-1J*fft_A_win_phase_df_t7.iloc[:,1:])  ], axis=1)
-                    st.session_state.scan.fft_A_avg_t7 = fft_A_win_df_t7.drop(columns='freq').values.mean(axis=1)
-            
             if hasattr(scan, 'filtered_df') and scan.filtered_df is not None:
-                # Calculate Base 2D FFT Plot limits
-                z_2d = np.abs(scan.ft_data)
-                max_2d = float(np.nanmax(z_2d)) if not np.isnan(np.nanmax(z_2d)) else 1.0
-                max_exc_freq_val = float(scan.freq_tau.max())
-
+                # --- MAPS ---
                 c_top_left, c_top_right = st.columns(2)
-                
-                # --- TOP LEFT: 2D FFT + Gaussian Ellipse ---
                 with c_top_left:
-                    c_p1_ctrl, c_p1_plot = st.columns([1.5, 8.5])
-                    with c_p1_ctrl:
-                        st.markdown("<br><br>", unsafe_allow_html=True)
-                        vmax_2d = st.number_input("vmax", value=max_2d, step=0.1, key="t7_vmax1")
-                        vmin_2d = st.number_input("vmin", value=0.0, step=0.1, key="t7_vmin1")
-                    with c_p1_plot:
-                        fig_2d = plotly_2d_fft(scan.ft_data, scan.freq_t, scan.freq_tau, title='2D FFT Reference', 
-                                            vmin=vmin_2d, vmax=vmax_2d, cmap='jet', 
-                                            log_scale=False, value_to_plot='Amplitude', plot_guidelines=False,
-                                            x_max=max_p_freq, y_max=max_exc_freq_val)
-                        
-                        # Draw Ellipse overlay
-                        ct = st.session_state['gauss_center_t']
-                        ctau = st.session_state['gauss_center_tau']
-                        fwhm_t = st.session_state['gauss_fwhm_t']
-                        fwhm_tau = st.session_state['gauss_fwhm_tau']
-                        fig_2d.add_shape(type="circle", x0=ct - fwhm_t/2.0, y0=ctau - fwhm_tau/2.0, x1=ct + fwhm_t/2.0, y1=ctau + fwhm_tau/2.0, line=dict(color="white", width=2, dash="dash"))
-                        
-                        fig_2d.update_layout(height=450)
-                        st.plotly_chart(fig_2d, width="stretch")
+                    ct, ctau, fwhm_t, fwhm_tau = st.session_state['gauss_center_t'], st.session_state['gauss_center_tau'], st.session_state['gauss_fwhm_t'], st.session_state['gauss_fwhm_tau']
+                    fig_2d = plotly_2d_fft(scan.ft_data, scan.freq_t, scan.freq_tau, title='2D FFT Reference', vmin=0, vmax=float(np.nanmax(np.abs(scan.ft_data))), cmap='jet', log_scale=False, value_to_plot='Amplitude', plot_guidelines=False, x_max=max_p_freq, y_max=st.session_state['t5_y_max'])
+                    fig_2d.add_shape(type="circle", x0=ct - fwhm_t/2.0, y0=ctau - fwhm_tau/2.0, x1=ct + fwhm_t/2.0, y1=ctau + fwhm_tau/2.0, line=dict(color="white", width=2, dash="dash"))
+                    st.plotly_chart(fig_2d, width="stretch")
                 
-                # --- TOP RIGHT: Filtered 2D FFT Map ---
                 with c_top_right:
+                    # Apply filter to 2D FFT for visualization
                     Freq_t, Freq_tau = np.meshgrid(scan.freq_t, scan.freq_tau)
                     sigma_t = fwhm_t / 2.3548200450309493 if fwhm_t > 0 else 1e-10
                     sigma_tau = fwhm_tau / 2.3548200450309493 if fwhm_tau > 0 else 1e-10
                     G = np.exp(-0.5 * ((Freq_t - ct)**2 / sigma_t**2 + (Freq_tau - ctau)**2 / sigma_tau**2))
                     G += np.exp(-0.5 * ((Freq_t + ct)**2 / sigma_t**2 + (Freq_tau + ctau)**2 / sigma_tau**2))
-                    
                     filtered_ft_data = scan.ft_data * G
                     
-                    c_p1b_ctrl, c_p1b_plot = st.columns([1.5, 8.5])
-                    with c_p1b_ctrl:
-                        st.markdown("<br><br>", unsafe_allow_html=True)
-                        st.number_input("vmax", value=vmax_2d, disabled=True, key="t7_vmax1b")
-                        st.number_input("vmin", value=vmin_2d, disabled=True, key="t7_vmin1b")
-                    with c_p1b_plot:
-                        fig_2d_filt = plotly_2d_fft(filtered_ft_data, scan.freq_t, scan.freq_tau, title='Filtered 2D FFT', 
-                                            vmin=vmin_2d, vmax=vmax_2d, cmap='jet', 
-                                            log_scale=False, value_to_plot='Amplitude', plot_guidelines=False,
-                                            x_max=max_p_freq, y_max=max_exc_freq_val)
-                        fig_2d_filt.update_layout(height=450)
-                        st.plotly_chart(fig_2d_filt, width="stretch")
+                    fig_2d_filt = plotly_2d_fft(filtered_ft_data, scan.freq_t, scan.freq_tau, title='Filtered 2D FFT', vmin=0, vmax=float(np.nanmax(np.abs(scan.ft_data))), cmap='jet', log_scale=False, value_to_plot='Amplitude', plot_guidelines=False, x_max=max_p_freq, y_max=st.session_state['t5_y_max'])
+                    st.plotly_chart(fig_2d_filt, width="stretch")
 
                 st.divider()
-                c_bot_left, c_bot_right = st.columns(2)
-
+                
                 # --- BOTTOM LEFT: Filtered Time-Time Map ---
+                c_bot_left, c_bot_right = st.columns(2)
                 with c_bot_left:
-                    filtered_tt = scan.filtered_df
-                    tt_max = float(np.max(np.abs(filtered_tt.drop(columns='time').values)))
-                    c_p2_ctrl, c_p2_plot = st.columns([1.5, 8.5])
-                    with c_p2_ctrl:
-                        st.markdown("<br><br>", unsafe_allow_html=True)
-                        vmax_tt = st.number_input("vmax", value=tt_max, step=0.01, format="%.4f", key='t7_vmax2')
-                    with c_p2_plot:
-                        fig_tt = plotly_2d_map_simple(filtered_tt, "Filtered Time-Time Map", vmin=-vmax_tt, vmax=vmax_tt)
-                        fig_tt.update_layout(height=450)
-                        st.plotly_chart(fig_tt, width="stretch")
+                    tt_data = scan.filtered_df; tt_max = float(np.max(np.abs(tt_data.drop(columns='time').values)))
+                    fig_tt = plotly_2d_map_simple(tt_data, "Filtered Time-Time Map", vmin=-tt_max, vmax=tt_max)
+                    st.plotly_chart(fig_tt, width="stretch")
 
                 # --- BOTTOM RIGHT: Filtered Time-Freq Map ---
                 with c_bot_right:
                     if hasattr(scan, 'filtered_tf_df') and scan.filtered_tf_df is not None:
-                        z_comp_1d = scan.filtered_tf_df.drop(columns='freq').values.T
+                        z_comp_t7 = scan.filtered_tf_df.drop(columns='freq').values.T
+                        freqs_t7 = scan.filtered_tf_df['freq'].values
+                        taus_t7 = scan.filtered_tf_df.columns[1:].astype(float)
                         
                         norm_ch = 'A' if norm_tf_method == 'A-pulse' else 'B' if norm_tf_method == 'B-pulse' else None
                         if norm_ch:
@@ -1379,79 +1517,101 @@ with tab7:
                             if avg_fft_t7 is not None:
                                 conj = np.conj(avg_fft_t7)[np.newaxis, :]
                                 mag_sq = (np.abs(avg_fft_t7)**2)[np.newaxis, :]
-                                z_complex = 2 * (z_comp_1d * conj) / mag_sq
+                                z_complex = 2 * (z_comp_t7 * conj) / mag_sq
                                 tf_title = f'Filtered Time-Freq Map (Normalized {t7_vtoplot})'
                             else:
-                                z_complex = z_comp_1d
+                                z_complex = z_comp_t7
                                 tf_title = f'Filtered Time-Freq Map ({t7_vtoplot})'
                         else:
-                            z_complex = z_comp_1d
+                            z_complex = z_comp_t7
                             tf_title = f'Filtered Time-Freq Map ({t7_vtoplot})'
                             
-                        if t7_vtoplot == 'Amplitude': z_1d = np.abs(z_complex)
-                        elif t7_vtoplot == 'Real': z_1d = np.real(z_complex)
-                        elif t7_vtoplot == 'Imaginary': z_1d = np.imag(z_complex)
-                        elif t7_vtoplot == 'Phase': z_1d = np.angle(z_complex)
-                        
-                        tf_cmap = 'bwr' if t7_vtoplot in ['Real', 'Imaginary'] else 'icefire' if t7_vtoplot == 'Phase' else 'jet'
-                            
-                        max_1d = float(np.nanmax(np.abs(z_1d))) if not np.isnan(np.nanmax(z_1d)) else 1.0
-                        min_1d_def = -max_1d if t7_vtoplot in ['Real', 'Imaginary'] else 0.0
+                        if t7_vtoplot == 'Amplitude': z_final = np.abs(z_complex)
+                        elif t7_vtoplot == 'Real': z_final = np.real(z_complex)
+                        elif t7_vtoplot == 'Imaginary': z_final = np.imag(z_complex)
+                        elif t7_vtoplot == 'Phase': z_final = np.angle(z_complex)
 
-                        c_p3_ctrl, c_p3_plot = st.columns([1.5, 8.5])
-                        with c_p3_ctrl:
-                            st.markdown("<br><br>", unsafe_allow_html=True)
-                            vmax_tf = st.number_input("vmax", value=max_1d, step=0.1, key=f"t7_vmax3_{norm_tf_method}_{t7_vtoplot}")
-                            vmin_tf = st.number_input("vmin", value=min_1d_def, step=0.1, key=f"t7_vmin3_{norm_tf_method}_{t7_vtoplot}")
-                        with c_p3_plot:
-                            temp_tf_df = scan.filtered_tf_df.copy()
-                            cols = temp_tf_df.columns.drop('freq')
-                            temp_tf_df[cols] = z_1d.T 
+                    c_tf_plot, c_tf_ctrl = st.columns([8.5, 1.5])
+                    with c_tf_ctrl:
+                        st.markdown("<br><br>", unsafe_allow_html=True)
+                        v_mx = st.number_input("vmax", value=float(np.nanmax(np.abs(z_final))), step=0.1, key="t7_tf_vmax")
+                        v_mn = st.number_input("vmin", value=-v_mx if t7_vtoplot in ['Real', 'Imaginary'] else 0.0, step=0.1, key="t7_tf_vmin")
+                    with c_tf_plot:
+                        fig_tf = go.Figure(data=go.Heatmap(
+                            z=z_final, x=freqs_t7, y=taus_t7, 
+                            colorscale=get_plotly_cmap('bwr' if t7_vtoplot in ['Real', 'Imaginary'] else 'jet'), zmin=v_mn, zmax=v_mx,
+                            hovertemplate="ν_t: %{x:.2f} THz<br>τ: %{y:.2f} ps<br>Value: %{z:.4f}<extra></extra>"
+                        ))
+                        
+                        # Draw slice lines on the map
+                        for item in st.session_state.t7_cs_taus:
+                            fig_tf.add_hline(y=item['tau'], line_dash="dash", line_color=item['color'], line_width=2)
+                        for item in st.session_state.t7_cs_vts:
+                            fig_tf.add_vline(x=item['vt'], line_dash="dash", line_color=item['color'], line_width=2)
                             
-                            fig_tf = go.Figure(data=go.Heatmap(
-                                z=z_1d, x=temp_tf_df['freq'].values, y=temp_tf_df.columns[1:].astype(float),
-                                colorscale=get_plotly_cmap(tf_cmap), zmin=vmin_tf, zmax=vmax_tf,
-                                hovertemplate="ν_t: %{x:.2f} THz<br>τ: %{y:.2f} ps<br>Value: %{z:.4f}<extra></extra>"
-                            ))
-                            
-                            for item in st.session_state.t7_cs_taus:
-                                if isinstance(item, dict):
-                                    fig_tf.add_hline(y=item['tau'], line_dash="dash", line_color=item['color'], line_width=2)
-                            
-                            fig_tf.update_layout(title=tf_title, xaxis_title="Probe frequency ν_t (THz)", yaxis_title="Excitation delay τ (ps)", height=450, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
-                            fig_tf.update_xaxes(range=[0, max_p_freq])
-                            st.plotly_chart(fig_tf, width="stretch")
+                        fig_tf.update_layout(title=tf_title, xaxis_title="Probe frequency ν_t (THz)", yaxis_title="Excitation delay τ (ps)", height=450, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
+                        fig_tf.update_xaxes(range=[0, max_p_freq])
+                        st.plotly_chart(fig_tf, width="stretch")
 
                 # --- 1D TIME-FREQ CROSS SECTIONS ---
                 if hasattr(scan, 'filtered_tf_df') and scan.filtered_tf_df is not None:
-                    st.divider()
-                    st.markdown("**Filtered Time-Frequency Cross Sections (Constant τ)**")
-                    
-                    if st.session_state.t7_cs_taus:
-                        fig_t7_cs = go.Figure()
-                        freqs = temp_tf_df['freq'].values
-                        
-                        for item in st.session_state.t7_cs_taus:
-                            t_val = item['tau']
-                            c_color = item['color']
-                            col_match = [c for c in temp_tf_df.columns[1:] if abs(float(c) - t_val) < 1e-5][0]
-                            col_idx = list(temp_tf_df.columns[1:]).index(col_match)
-                            
-                            y_slice = z_1d[col_idx, :]
-                            fig_t7_cs.add_trace(go.Scatter(
-                                x=freqs, y=y_slice, mode='lines', name=f"τ = {t_val} ps", line=dict(color=c_color, width=2)
-                            ))
+                    if st.session_state.t7_cs_taus or st.session_state.t7_cs_vts:
+                        st.divider()
+                        st.markdown("**1D Cross Sections**")
                         
                         y_axis_lbl = f"Normalized {t7_vtoplot} (a.u.)" if norm_tf_method != 'None' else f"{t7_vtoplot} (a.u.)"
-                        fig_t7_cs.update_layout(
-                            xaxis_title="Probe frequency ν_t (THz)", yaxis_title=y_axis_lbl, 
-                            height=400, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0),
-                            hovermode="x unified"
-                        )
-                        fig_t7_cs.update_xaxes(range=[0, max_p_freq], showgrid=True, gridcolor='lightgray', showspikes=True, spikemode="toaxis", spikecolor="black", spikethickness=1)
-                        st.plotly_chart(fig_t7_cs, width="stretch")
+                        
+                        # Plot Tau (Horizontal) Slices
+                        if st.session_state.t7_cs_taus:
+                            fig_t7_tau = go.Figure()
+                            export_dict_tau = {'Frequency (THz)': freqs_t7}
+                            
+                            for item in st.session_state.t7_cs_taus:
+                                t_val = item['tau']
+                                idx_m = np.argmin(np.abs(taus_t7 - t_val))
+                                y_slice = z_final[idx_m, :]
+                                fig_t7_tau.add_trace(go.Scatter(
+                                    x=freqs_t7, y=y_slice, mode='lines', name=f"τ = {t_val} ps", line=dict(color=item['color'], width=2)
+                                ))
+                                export_dict_tau[f"tau_{t_val}ps"] = y_slice
+                                
+                            fig_t7_tau.update_layout(title="Spectra (Constant Delay τ)", xaxis_title="Probe frequency ν_t (THz)", yaxis_title=y_axis_lbl, height=350, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0), hovermode="x unified")
+                            fig_t7_tau.update_xaxes(range=[0, max_p_freq])
+                            st.plotly_chart(fig_t7_tau, width="stretch")
+
+                            # Export Tau
+                            csv_tau = pd.DataFrame(export_dict_tau).to_csv(index=False)
+                            c_eta1, c_eta2, _ = st.columns([1.2, 1.2, 4])
+                            c_eta1.download_button("💾 Save Spectra", csv_tau, f"TF_Spectra_{t7_vtoplot}.csv", "text/csv", key="btn_t7_save_tau")
+                            with c_eta2: 
+                                with st.popover("📋 Copy Spectra"): st.code(csv_tau, language="text")
+
+                        # Plot Vt (Vertical) Slices
+                        if st.session_state.t7_cs_vts:
+                            st.markdown("<br>", unsafe_allow_html=True)
+                            fig_t7_vt = go.Figure()
+                            export_dict_vt = {'Delay (ps)': taus_t7}
+                            
+                            for item in st.session_state.t7_cs_vts:
+                                v_val = item['vt']
+                                idx_m = np.argmin(np.abs(freqs_t7 - v_val))
+                                x_slice = z_final[:, idx_m]
+                                fig_t7_vt.add_trace(go.Scatter(
+                                    x=taus_t7, y=x_slice, mode='lines', name=f"ν_t = {v_val:.3f} THz", line=dict(color=item['color'], width=2)
+                                ))
+                                export_dict_vt[f"vt_{v_val:.3f}THz"] = x_slice
+                                
+                            fig_t7_vt.update_layout(title="Kinetics (Constant Frequency ν_t)", xaxis_title="Excitation delay τ (ps)", yaxis_title=y_axis_lbl, height=350, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0), hovermode="x unified")
+                            st.plotly_chart(fig_t7_vt, width="stretch")
+
+                            # Export Vt
+                            csv_vt = pd.DataFrame(export_dict_vt).to_csv(index=False)
+                            c_evt1, c_evt2, _ = st.columns([1.2, 1.2, 4])
+                            c_evt1.download_button("💾 Save Kinetics", csv_vt, f"TF_Kinetics_{t7_vtoplot}.csv", "text/csv", key="btn_t7_save_vt")
+                            with c_evt2: 
+                                with st.popover("📋 Copy Kinetics"): st.code(csv_vt, language="text")
                     else:
-                        st.info("Add a τ slice from the left panel to display 1D cross sections here.")
+                        st.info("Add a slice from the left panel to display 1D cross sections here.")
 
 # ==========================================
 # TAB 8: FFT Explorer
@@ -1509,57 +1669,6 @@ with tab8:
         fft_A_arr = st.session_state['tab8_fft_A_tau0']
         fft_B_arr = st.session_state['tab8_fft_B_tau0']
 
-        def get_interactions(chi_id, nuA, nuB, label_prefix, color):
-            # Wave-mixing mapping
-            mapping = {
-                "chi2": [(1, 1), (1, -1)],
-                "chi3": [(2, 1), (2, -1), (1, 2), (1, -2), (1, 0), (0, 1)],
-                "chi4": [(3, 1), (3, -1), (2, 2), (2, -2), (2, 0), (0, 2), (1, 2), (1, -1), (0, 0)],
-                "chi5": [(4, 1), (4, -1), (3, 2), (3, -2), (2, 3), (2, -3), (2, 1), (2, -1), (1, 0), (0, 1)],
-                "chi7": [(6, 1), (6, -1), (5, 2), (5, -2), (4, 3), (4, -3), (3, 4), (3, -4), (2, 5), (2, -5), (1, 6), (1, -6)]
-            }
-            # Self-interacting terms
-            self_mapping = {
-                "chi2": [(2, 0), (0, 2), (0, 0)],
-                "chi3": [(3, 0), (0, 3)],
-                "chi4": [(4, 0), (0, 4)],
-                "chi5": [(5, 0), (0, 5), (3, 0), (0, 3)]
-            }
-
-            pairs = mapping.get(chi_id, [])
-            self_pairs = self_mapping.get(chi_id, [])
-
-            interactions = []
-            # Combine wave-mixing and self-interacting terms
-            for cA, cB in pairs + self_pairs:
-                symbol = 'circle' if (cA, cB) in self_pairs else 'x'
-                x = cA * nuA + cB * nuB
-                y = cA * nuA
-
-                if x < 0:
-                    x = -x
-                    y = -y
-                    m_cA, m_cB = -cA, -cB
-                else:
-                    m_cA, m_cB = cA, cB
-
-                label_parts = []
-                if m_cA != 0:
-                    sign = "+" if m_cA > 0 else "-"
-                    val = abs(m_cA) if abs(m_cA) > 1 else ""
-                    label_parts.append(f"{sign}{val}ν_A")
-                if m_cB != 0:
-                    sign = "+" if m_cB > 0 else "-"
-                    val = abs(m_cB) if abs(m_cB) > 1 else ""
-                    label_parts.append(f"{sign}{val}ν_B")
-
-                label = " ".join(label_parts)
-                if label.startswith("+"): label = label[1:]
-                if not label: label = "0"
-
-                interactions.append({'x': x, 'y': y, 'label': f"{label_prefix}: {label}", 'color': color, 'symbol': symbol})
-            return interactions
-
         c_freq1, c_freq2, c_inter = st.columns([1, 1, 4])
         nuA = c_freq1.number_input(r"$\nu_A$ (THz)", value=st.session_state.get('tab8_nuA_peak', 1.0), step=0.1, key="tab8_nuA")
         nuB = c_freq2.number_input(r"$\nu_B$ (THz)", value=st.session_state.get('tab8_nuB_peak', 0.5), step=0.1, key="tab8_nuB")
@@ -1601,7 +1710,7 @@ with tab8:
 
         max_2d = float(np.nanmax(np.abs(z_2d))) if not np.isnan(np.nanmax(z_2d)) else 1.0
         min_2d_def = -max_2d if (val_type in['Real', 'Imaginary', 'Phase'] and not log_s) else float(np.nanmin(z_2d))
-        max_exc_freq_val = float(scan.freq_tau.max())
+        max_exc_freq_val = st.session_state['t5_y_max']
 
         c_p1, c_s1 = st.columns([8.5, 1.5])
         with c_s1:
@@ -1646,7 +1755,7 @@ with tab8:
             st.plotly_chart(fig_2d, width="stretch")
 
         st.divider()
-        st.subheader("Linear FFT at τ ≈ 0 ps")
+        st.subheader("Linear FFT at τ ~ 0 ps")
 
         # Reuse pre-calculated FFTs from session state
         fft_A_arr = st.session_state['tab8_fft_A_tau0']
@@ -1677,6 +1786,7 @@ with tab9:
 
         c1, c2 = st.columns(2)
         with c1:
+            inc_t1_grid = st.checkbox("Tab 1: 2x2 Grid (Time-Time)", value=True)
             inc_tds_time = st.checkbox("Tab 2: Time-domain and Spectrum", value=True)
             inc_win_nl = st.checkbox("Tab 4: Windowed NL (Time-Time)", value=True)
             inc_fft_2d = st.checkbox("Tab 5: 2D FFT Map", value=True)
@@ -1685,6 +1795,7 @@ with tab9:
             inc_tf_map = st.checkbox("Tab 5: Time-Freq Map", value=False)
             inc_cross_sections = st.checkbox("Tab 6: 2D Cross Sections", value=False)
             inc_gauss_filt = st.checkbox("Tab 7: Filtered Maps", value=False)
+            inc_fft_explorer = st.checkbox("Tab 8: FFT Explorer", value=False)
 
         report_name = st.text_input("Report Filename", value=f"Summary_{os.path.basename(st.session_state.base_name)}.pdf")
 
@@ -1722,6 +1833,12 @@ with tab9:
                         os.remove(tmp_img)
 
                     scan = st.session_state.scan
+
+                    # Tab 1: 2x2 Grid
+                    if inc_t1_grid:
+                        fig_t1 = plotly_2x2_grid(scan, title=f"Raw 2D Data: {os.path.basename(st.session_state.base_name)}", 
+                                                 min_t=st.session_state.t1_min_t, max_t=st.session_state.t1_max_t, vmax=st.session_state.t1_vmax)
+                        add_plotly_to_pdf(fig_t1, "Tab 1: 2x2 Time-Domain Grid", pdf)
 
                     # Tab 2: Time domain & Spectrum
                     if inc_tds_time:
@@ -1784,7 +1901,7 @@ with tab9:
                         fig_tab5_2d = plotly_2d_fft(z_comp, scan.freq_t, scan.freq_tau, f"2D FFT ({val_type})", 
                                                     vmin=vmin5, vmax=vmax5, 
                                                     cmap=cmap5, log_scale=log_s, value_to_plot=val_type, 
-                                                    plot_guidelines=True, x_max=xmax5)
+                                                    plot_guidelines=True, x_max=xmax5, y_max=st.session_state.get('t5_y_max'))
                         add_plotly_to_pdf(fig_tab5_2d, f"2D FFT Magnitude ({val_type})", pdf)
 
                     # Tab 5: Projections
@@ -1934,7 +2051,7 @@ with tab9:
                             fig_2d_filt = plotly_2d_fft(filtered_ft_data, scan.freq_t, scan.freq_tau, title='Filtered 2D FFT', 
                                                 vmin=vmin_2d_filt, vmax=vmax_2d_filt, cmap='jet', 
                                                 log_scale=False, value_to_plot='Amplitude', plot_guidelines=False,
-                                                x_max=xmax7, y_max=float(scan.freq_tau.max()))
+                                                x_max=xmax7, y_max=st.session_state.get('t5_y_max'))
                             add_plotly_to_pdf(fig_2d_filt, "Filtered 2D FFT Map", pdf)
 
                             if st.session_state.t7_cs_taus:
@@ -1950,6 +2067,55 @@ with tab9:
                                 fig_t7_cs.update_layout(xaxis_title="Probe frequency ν_t (THz)", yaxis_title=y_lbl, template="plotly_white")
                                 fig_t7_cs.update_xaxes(range=[0, xmax7])
                                 add_plotly_to_pdf(fig_t7_cs, "Filtered Time-Freq Cross Sections", pdf)
+
+                    # Tab 8: FFT Explorer
+                    if inc_fft_explorer:
+                        val_type = st.session_state.get('tab8_vtoplot', 'Amplitude')
+                        log_s = st.session_state.get('tab8_log', False)
+                        cmap8 = st.session_state.get('tab8_cmap', 'jet')
+                        xmax8 = st.session_state.get('t8_x_max', 3.0)
+                        nuA = st.session_state.get('tab8_nuA', 1.0)
+                        nuB = st.session_state.get('tab8_nuB', 0.5)
+
+                        vmax_2d = st.session_state.get('t8_vmax', 1.0)
+                        vmin_2d = st.session_state.get('t8_vmin', 0.0)
+
+                        z_comp = scan.ft_data
+                        fig_2d = plotly_2d_fft(z_comp, scan.freq_t, scan.freq_tau, title="2D FFT Interaction Explorer", 
+                                            vmin=vmin_2d, vmax=vmax_2d, cmap=cmap8, 
+                                            log_scale=log_s, value_to_plot=val_type, plot_guidelines=True,
+                                            x_max=xmax8, y_max=st.session_state.get('t5_y_max'))
+
+                        # Interaction points
+                        orders = ["chi2", "chi3", "chi4", "chi5", "chi7"]
+                        labels = ["chi(2)", "chi(3)", "chi(4)", "chi(5)", "chi(7)"] # ASCII-safe labels for PDF
+                        colors = ["#636EFA", "#EF553B", "#00CC96", "#AB63FA", "#FFA15A"] 
+                        
+                        all_pts = []
+                        for i, (ord_id, lbl) in enumerate(zip(orders, labels)):
+                            if st.session_state.get(f"tab8_check_{ord_id}", ord_id == "chi3"):
+                                # Use original symbols for points as they render into images
+                                pts = get_interactions(ord_id, nuA, nuB, lbl, colors[i])
+                                if pts:
+                                    fig_2d.add_trace(go.Scatter(
+                                        x=[p['x'] for p in pts], y=[p['y'] for p in pts], 
+                                        mode='markers', name=lbl,
+                                        marker=dict(color=colors[i], size=8, symbol=[p['symbol'] for p in pts])
+                                    ))
+                        add_plotly_to_pdf(fig_2d, "FFT Explorer: Interaction Overlay", pdf)
+
+                        # Linear FFT at tau=0
+                        fft_A_t0 = st.session_state.get('tab8_fft_A_tau0')
+                        fft_B_t0 = st.session_state.get('tab8_fft_B_tau0')
+                        if fft_A_t0 is not None and fft_B_t0 is not None:
+                            fig_1d = make_subplots(rows=1, cols=1)
+                            fig_1d.add_trace(go.Scatter(x=fft_B_t0[0], y=fft_B_t0[1], name='B-Pulse FFT', line=dict(color='blue')))
+                            fig_1d.add_trace(go.Scatter(x=fft_A_t0[0], y=fft_A_t0[1], name='A-Pulse FFT', line=dict(color='red')))
+                            fig_1d.add_vline(x=nuA, line_dash="dash", line_color="red")
+                            fig_1d.add_vline(x=nuB, line_dash="dash", line_color="blue")
+                            fig_1d.update_layout(xaxis_title="Frequency (THz)", yaxis_title="FFT Amplitude", template="plotly_white")
+                            fig_1d.update_xaxes(range=[0, xmax8])
+                            add_plotly_to_pdf(fig_1d, "Linear FFT at tau ~ 0 ps", pdf)
 
                     # Output PDF
                     output_path = os.path.join(os.path.dirname(st.session_state.base_name), report_name)

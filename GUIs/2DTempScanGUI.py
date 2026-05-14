@@ -20,7 +20,7 @@ if parent_dir not in sys.path:
 
 # --- IMPORT USER PACKAGE ---
 try:
-    from mcgillthz.twodim_analysis import THzExp, subtract_leak_NL, window_2d
+    from mcgillthz.twodim_analysis import THzExp, subtract_leak_NL, fit_leak_NL, window_2d
     from mcgillthz.fft_utils import do_fft_all_taus
 except ImportError as e:
     st.error(f"Import Error: {e}\nEnsure your folder structure matches: parent/mcgillthz/ and parent/GUIs/")
@@ -316,20 +316,30 @@ with tab1:
                     config_path = os.path.join(folder_path, "analysis_config.json")
                     has_calib = os.path.exists(calib_path)
                     
+                    # Default parameters
+                    defaults = {
+                        'apply_calibration': True,
+                        'fft_window_type': 'hann', 'fft_min_time': -6.0, 'fft_max_time': 6.0, 'fft_pad_p2': 1,
+                        'leak_tau_min': -2.0, 'leak_tau_max': 0.0, 'leak_t_min': -2.0, 'leak_t_max': 1.0, 'leak_method': 'Fit',
+                        'win_w_type': 'tukey', 'win_tukey_alpha': 0.5, 'win_min_time': -9.0, 'win_max_time': 10.0,
+                        'win_flat_tau_start': -0.5, 'win_flat_tau_end': 1.5, 'win_min_tau': -1.5, 'win_max_tau': 2.5,
+                        'win_sub_baseline': False, 'win_t_base_min': -2.0, 'win_t_base_max': -1.0,
+                        'fft2d_Nt': 1024, 'fft2d_Ntau': 128,
+                        'gauss_center_t': 0.0, 'gauss_center_tau': 0.0, 'gauss_fwhm_t': 3.0, 'gauss_fwhm_tau': 3.0,
+                        't7_fft_win': 'hann', 't7_fft_min_t': -6.0, 't7_fft_max_t': 6.0, 't7_fft_pad': 1
+                    }
+
                     if os.path.exists(config_path):
                         with open(config_path, 'r') as f:
                             cfg = json.load(f)
+                        # Merge loaded config with defaults to handle missing keys
+                        for k, v in defaults.items():
+                            if k not in cfg:
+                                cfg[k] = v
                         st.session_state.config_loaded = cfg
                     else:
                         st.warning("No `analysis_config.json` found. Using fallback default parameters.")
-                        cfg = {
-                            'fft_window_type': 'hann', 'fft_min_time': -6.0, 'fft_max_time': 6.0, 'fft_pad_p2': 1,
-                            'leak_tau_min': -2.0, 'leak_tau_max': 0.0, 'leak_t_min': -2.0, 'leak_t_max': 1.0,
-                            'win_w_type': 'tukey', 'win_tukey_alpha': 0.5, 'win_min_time': -9.0, 'win_max_time': 10.0,
-                            'win_flat_tau_start': -0.5, 'win_flat_tau_end': 1.5, 'win_min_tau': -1.5, 'win_max_tau': 2.5,
-                            'win_sub_baseline': False, 'win_t_base_min': -2.0, 'win_t_base_max': -1.0,
-                            'fft2d_Nt': 1024, 'fft2d_Ntau': 128
-                        }
+                        cfg = defaults
                         st.session_state.config_loaded = cfg
 
                     temp_dict = {}
@@ -337,19 +347,23 @@ with tab1:
                     progress = st.progress(0)
                     status = st.empty()
                     
+                    # Backend window mapping
+                    w_type_fft = ('tukey', 0.5) if cfg.get('fft_window_type') == 'tukey (alpha=0.5)' else cfg.get('fft_window_type', 'hann')
+                    use_calib = cfg.get('apply_calibration', True) and os.path.exists(calib_path)
+
                     for idx, base in enumerate(bases):
                         b_name = os.path.basename(base)
                         T = extract_temperature(b_name)
                         if T is not None:
                             status.text(f"Processing: {b_name} ({T} K)...")
                             try:
-                                scan = THzExp(base, calibration_file=calib_path if has_calib else None, shift_times=True)
+                                scan = THzExp(base, calibration_file=calib_path if use_calib else None, shift_times=True)
                                 
                                 # 1D FFTs
-                                scan.fft_A, _ = do_fft_all_taus(scan.A, window=cfg['fft_window_type'], min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
-                                scan.fft_B, _ = do_fft_all_taus(scan.B, window=cfg['fft_window_type'], min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
-                                scan.fft_AB, _ = do_fft_all_taus(scan.AB, window=cfg['fft_window_type'], min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
-                                scan.fft_NL, _ = do_fft_all_taus(scan.NL, window=cfg['fft_window_type'], min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
+                                scan.fft_A, _ = do_fft_all_taus(scan.A, window=w_type_fft, min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
+                                scan.fft_B, _ = do_fft_all_taus(scan.B, window=w_type_fft, min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
+                                scan.fft_AB, _ = do_fft_all_taus(scan.AB, window=w_type_fft, min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
+                                scan.fft_NL, _ = do_fft_all_taus(scan.NL, window=w_type_fft, min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
 
                                 # Track Global FFT Maximum for fixed amplitude mapping
                                 a_max = np.nanmax(np.abs(scan.fft_A.drop(columns='freq').values))
@@ -357,7 +371,11 @@ with tab1:
                                 global_max_fft = max(global_max_fft, a_max, b_max)
                                 
                                 # Process Pipeline
-                                scan.no_bg = subtract_leak_NL(scan.NL, cfg['leak_tau_min'], cfg['leak_tau_max'], cfg['leak_t_min'], cfg['leak_t_max'])
+                                if cfg.get('leak_method', 'Average') == 'Average':
+                                    scan.no_bg = subtract_leak_NL(scan.NL, cfg['leak_tau_min'], cfg['leak_tau_max'], cfg['leak_t_min'], cfg['leak_t_max'])
+                                else:
+                                    scan.no_bg, _ = fit_leak_NL(scan.NL, scan.A, cfg['leak_tau_min'], cfg['leak_tau_max'], cfg['leak_t_min'], cfg['leak_t_max'])
+
                                 t_win = (cfg['win_w_type'], cfg['win_tukey_alpha']) if cfg['win_w_type'] == 'tukey' else cfg['win_w_type']
                                 scan.windowed = window_2d(scan.no_bg, t_window=t_win, 
                                                           flat_tau_start=cfg['win_flat_tau_start'], flat_tau_end=cfg['win_flat_tau_end'], 

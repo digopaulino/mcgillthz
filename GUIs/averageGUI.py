@@ -8,6 +8,7 @@ import shutil
 import re
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from scipy.interpolate import interp1d
 
 # --- DYNAMIC PATH RESOLUTION ---
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +22,9 @@ try:
 except ImportError as e:
     st.error(f"Import Error: {e}\nEnsure your folder structure matches: parent/mcgillthz/ and parent/GUIs/")
     st.stop()
+
+# --- CONSTANTS ---
+C_LIGHT = 0.299792458 # mm/ps
 
 # --- PAGE CONFIGURATION ---
 st.set_page_config(page_title="THz 2D Averaging & Correction", layout="wide")
@@ -80,6 +84,8 @@ if 'dataset_list' not in st.session_state:
     st.session_state.dataset_list = []
 if 'current_base_path' not in st.session_state:
     st.session_state.current_base_path = None
+if 'averaged_scans' not in st.session_state:
+    st.session_state.averaged_scans = {}
 
 # --- HELPER FUNCTIONS ---
 def select_multiple_files():
@@ -91,7 +97,7 @@ root = tk.Tk()
 root.attributes('-topmost', True)
 root.withdraw()
 file_paths = filedialog.askopenfilenames(
-    title="Select 2D Data Files",
+    title="Select 2D Data Files to Import",
     filetypes=[("CSV Files", "*.csv"), ("All Files", "*.*")]
 )
 print("|".join(file_paths))
@@ -102,6 +108,22 @@ print("|".join(file_paths))
         return output.split("|")
     return []
 
+def select_file(title="Select a 2D Data File"):
+    script = f"""
+import tkinter as tk
+from tkinter import filedialog
+root = tk.Tk()
+root.attributes('-topmost', True)
+root.withdraw()
+file_path = filedialog.askopenfilename(
+    title="{title}",
+    filetypes=[("CSV Files", "*.csv"), ("All Files", "*.*")]
+)
+print(file_path)
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    return result.stdout.strip()
+
 def extract_basenames(file_paths):
     """Extracts unique base paths and returns them sorted."""
     basenames = set()
@@ -109,6 +131,33 @@ def extract_basenames(file_paths):
         base = p.replace('_AB.csv', '').replace('_A.csv', '').replace('_B.csv', '').replace('_NL.csv', '')
         basenames.add(base)
     return sorted(list(basenames))
+
+class AveragedScan:
+    def __init__(self, a, b, ab, meta):
+        self.A = a
+        self.B = b
+        self.AB = ab
+        self.NL = ab.drop(columns='time') - a.drop(columns='time').values - b.drop(columns='time').values
+        self.NL.insert(0, 'time', a['time'].values)
+        self.metadata = meta
+
+    def apply_calibration(self, calib_file):
+        if not calib_file: return
+        calibration = np.genfromtxt(calib_file, skip_header=1)
+        # calibration[0] is time, calibration[1] is intensity
+        
+        def apply_to_df(df):
+            new_df = df.copy()
+            data_cols = new_df.columns[1:]
+            new_df[data_cols] = new_df[data_cols].divide(calibration[1], axis=0)
+            new_df['time'] = calibration[0]
+            return new_df
+            
+        self.A = apply_to_df(self.A)
+        self.B = apply_to_df(self.B)
+        self.AB = apply_to_df(self.AB)
+        self.NL = self.AB.drop(columns='time') - self.A.drop(columns='time').values - self.B.drop(columns='time').values
+        self.NL.insert(0, 'time', self.A['time'].values)
 
 def get_root_name(base_path):
     """Extracts the root name (strips trailing _1, _2)."""
@@ -129,7 +178,7 @@ def get_display_name_simple(p):
     return f"✅ {b_name}"
 
 def update_dataset_flags(base_path):
-    """Syncs widget state back to the dataset dictionary."""
+    """Callback to sync widget state back to the dataset dictionary."""
     if base_path in st.session_state.datasets:
         st.session_state.datasets[base_path]['noisy'] = st.session_state[f"cb_noisy_{base_path}"]
         st.session_state.datasets[base_path]['cleared'] = st.session_state[f"cb_cleared_{base_path}"]
@@ -156,14 +205,15 @@ def auto_correct_dataset(base_path, threshold_corr, amp_tolerance=0.5, N=50, sca
         return {
             'scan_original': scan_orig, 'scan_corrected': scan_corrected,
             'flips': flips_info, 'pending_flips': [],
-            'status': f'🛠️ Corrected {len(flips_info)} flips (Corr < {threshold_corr} or Amp > {amp_tolerance}).',
+            'status': f'🛠️ Corrected {len(flips_info)} flips.',
             'is_saved': False, 'noisy': False, 'cleared': False
         }
 
 def plotly_2x2_grid(scan, title):
     """Renders a 2x2 interactive grid using Plotly."""
     fig = make_subplots(rows=2, cols=2, subplot_titles=['AB', 'Nonlinear', 'A', 'B'], 
-                        shared_xaxes=True, shared_yaxes=True, vertical_spacing=0.1)
+                        shared_xaxes=True, shared_yaxes=True, 
+                        vertical_spacing=0.05, horizontal_spacing=0.03)
     dfs = [scan.AB, scan.NL, scan.A, scan.B]
     positions = [(1,1), (1,2), (2,1), (2,2)]
     t = dfs[0]['time'].values
@@ -178,8 +228,9 @@ def plotly_2x2_grid(scan, title):
         ), row=positions[i][0], col=positions[i][1])
     fig.update_layout(
         title_text=title, height=550, template="plotly_white",
-        coloraxis=dict(colorscale='RdBu_r', colorbar_x=0.45, colorbar_title="A/B/AB"),
-        coloraxis2=dict(colorscale='RdBu_r', colorbar_x=1.0, colorbar_title="NL")
+        coloraxis=dict(colorscale='RdBu_r', showscale=False),
+        coloraxis2=dict(colorscale='RdBu_r', showscale=False),
+        margin=dict(t=40, b=10, l=10, r=10)
     )
     fig.update_xaxes(title_text="THz time t (ps)", row=2)
     fig.update_yaxes(title_text="Excitation delay τ (ps)", col=1)
@@ -196,12 +247,17 @@ if st.sidebar.button("📁 Browse and Load Data", type="primary", width="stretch
         status_text = st.sidebar.empty()
         for idx, base in enumerate(bases):
             try:
-                scan_orig = THzExp(base, shift_times=True)
-                scan_corr = THzExp(base, shift_times=True)
+                base_dir = os.path.dirname(base)
+                calib_path = os.path.join(base_dir, "calibration.csv")
+                calib_to_use = calib_path if os.path.exists(calib_path) else None
+                
+                scan_orig = THzExp(base, calibration_file=calib_to_use, shift_times=True)
+                scan_corr = THzExp(base, calibration_file=calib_to_use, shift_times=True)
                 st.session_state.datasets[base] = {
                     'scan_original': scan_orig, 'scan_corrected': scan_corr,
                     'flips': [], 'pending_flips': [],
-                    'status': 'Loaded.', 'is_saved': False, 'noisy': False, 'cleared': False
+                    'status': 'Loaded' + (' (Calibrated)' if calib_to_use else '.'), 
+                    'is_saved': False, 'noisy': False, 'cleared': False
                 }
                 st.session_state[f"cb_noisy_{base}"] = False
                 st.session_state[f"cb_cleared_{base}"] = False
@@ -222,14 +278,14 @@ if st.session_state.dataset_list:
     for base in st.session_state.dataset_list:
         c1, c2, c3 = st.sidebar.columns([12, 1, 1], gap="small")
         is_active = (st.session_state.current_base_path == base)
-        if c1.button(get_display_name_simple(base), key=f"btn_sel_{base}", use_container_width=True, type="primary" if is_active else "secondary"):
+        if c1.button(get_display_name_simple(base), key=f"btn_sel_{base}", width="stretch", type="primary" if is_active else "secondary"):
             st.session_state.current_base_path = base
             st.rerun()
         c2.checkbox("N", key=f"cb_noisy_{base}", label_visibility="collapsed", on_change=update_dataset_flags, args=(base,))
         c3.checkbox("L", key=f"cb_cleared_{base}", label_visibility="collapsed", on_change=update_dataset_flags, args=(base,))
 
 # --- MAIN TABS ---
-tab_correction, tab_averaging = st.tabs(["Phase Flip Correction", "Average Scans"])
+tab_correction, tab_averaging, tab_merging = st.tabs(["Phase Flip Correction", "Average Scans", "Merge Scans (Time Axis)"])
 
 # --- TAB 1: PHASE FLIP CORRECTION ---
 with tab_correction:
@@ -238,13 +294,10 @@ with tab_correction:
     else:
         st.subheader("Batch Auto-Correction")
         bc1, bc2, bc3, bc4 = st.columns([1, 1, 1, 1])
-        threshold = bc1.number_input("Global Min Correlation", value=0.5, step=0.01, min_value=0.0, max_value=1.0,
-                                     help="Flip detected when Pearson correlation is smaller than this value. Higher values are more sensitive.")
-        amp_tol = bc2.number_input("Global Amp Tolerance", value=0.5, step=0.1,
-                                   help="Flip detected when amplitude change is bigger than this factor. Lower values are more senstitive.")
-        N_param = bc3.number_input("Peak Window Size (N)", value=50, step=5,
-                                   help="Window width around the peak electric field that will be considered in the flip detection.")
-        if bc4.button("🛠️ Auto-Detect & Correct All", width="stretch"):
+        threshold = bc1.number_input("Global Min Correlation", value=0.5, step=0.01, min_value=0.0, max_value=1.0)
+        amp_tol = bc2.number_input("Global Amp Tolerance", value=0.5, step=0.1)
+        N_param = bc3.number_input("Window Size (N)", value=50, step=5)
+        if bc4.button("🛠️ Auto-Correct All", width="stretch"):
             progress_bar = st.progress(0)
             for idx, base in enumerate(st.session_state.dataset_list):
                 try:
@@ -252,7 +305,7 @@ with tab_correction:
                     new_data = auto_correct_dataset(base, threshold, amp_tolerance=amp_tol, N=N_param)
                     new_data['noisy'], new_data['cleared'] = old_noisy, old_cleared
                     st.session_state.datasets[base] = new_data
-                except Exception as e: st.error(f"Error processing {base}: {e}")
+                except Exception as e: st.error(f"Error processing {os.path.basename(base)}: {e}")
                 progress_bar.progress((idx + 1) / len(st.session_state.dataset_list))
             st.rerun()
 
@@ -309,7 +362,7 @@ with tab_correction:
                                                    label_visibility="collapsed")
                     
                     st.markdown("<br>", unsafe_allow_html=True)
-                    if st.button("🚀 Correct Scan", type="primary", use_container_width=True):
+                    if st.button("🚀 Correct Scan", type="primary", width="stretch"):
                         scan_corr = THzExp(selected_base_path, shift_times=True)
                         final_flips = []
                         for pf in data['pending_flips']:
@@ -402,32 +455,267 @@ with tab_averaging:
                                     avg_A_data = first_scan.A.drop(columns='time').values
                                     avg_B_data = first_scan.B.drop(columns='time').values
                                     avg_AB_data = first_scan.AB.drop(columns='time').values
-                                
+
                                 def make_df(data):
                                     df = pd.DataFrame(data, columns=tau_cols)
                                     df.insert(0, 'time', time_axis); return df
                                 avg_A, avg_B, avg_AB = make_df(avg_A_data), make_df(avg_B_data), make_df(avg_AB_data)
                                 
-                                parent_of_root = os.path.dirname(root); raw_dir = os.path.join(parent_of_root, 'raw_files')
-                                move_req = os.path.basename(parent_of_root) != 'raw_files'
+                                parent_dir_root = os.path.dirname(root)
+                                raw_dir = os.path.join(parent_dir_root, 'raw_files')
+                                move_req = os.path.basename(parent_dir_root) != 'raw_files'
                                 if move_req: os.makedirs(raw_dir, exist_ok=True)
-                                output_root = os.path.join(os.path.dirname(parent_of_root), os.path.basename(root)) if not move_req else root
+                                output_root = os.path.join(os.path.dirname(parent_dir_root), os.path.basename(root)) if not move_req else root
+
                                 if move_req:
                                     for s in scans:
                                         for ch in ['A', 'B', 'AB']:
-                                            fn = f"{s}_{ch}.csv"; 
-                                            if os.path.exists(fn): shutil.move(fn, os.path.join(raw_dir, os.path.basename(fn)))
+                                            f_name = f"{s}_{ch}.csv"
+                                            if os.path.exists(f_name): shutil.move(f_name, os.path.join(raw_dir, os.path.basename(f_name)))
 
-                                def save_with_header(data_arr, path, orig_p, ch):
+                                def save_with_header(df, path, orig_p, ch):
                                     src = os.path.join(raw_dir, os.path.basename(f"{orig_p}_{ch}.csv"))
-                                    h = ""; 
+                                    h = ""
                                     if os.path.exists(src):
                                         with open(src, 'r') as f: h = f.readline().strip()
-                                    np.savetxt(path, data_arr.T, delimiter=',', header=h, comments='')
+                                    
+                                    data_to_write = df.drop(columns='time').values.T
+                                    num_cols = data_to_write.shape[1]
+                                    
+                                    # Update the data points count in the header if it exists
+                                    # Format: ... stage1:X, stage2:Y, # of data points:Z, ...
+                                    if "points" in h:
+                                        parts = h.split(',')
+                                        new_parts = []
+                                        for p in parts:
+                                            if "points" in p.lower():
+                                                label = p.split(':')[0]
+                                                new_parts.append(f"{label}:{num_cols}")
+                                            else:
+                                                new_parts.append(p)
+                                        h = ",".join(new_parts)
+                                    
+                                    # Pad header with commas to reach the same length as data columns
+                                    current_commas = h.count(',')
+                                    needed_commas = num_cols - 1
+                                    if needed_commas > current_commas:
+                                        h += "," * (needed_commas - current_commas)
+                                    
+                                    np.savetxt(path, data_to_write, delimiter=',', header=h, comments='')
 
                                 save_with_header(avg_A, f"{output_root}_A.csv", selected_scans[0], 'A')
                                 save_with_header(avg_B, f"{output_root}_B.csv", selected_scans[0], 'B')
                                 save_with_header(avg_AB, f"{output_root}_AB.csv", selected_scans[0], 'AB')
-                                st.success("Saved successfully!"); st.balloons()
-                            except Exception as e: st.error(f"Error: {e}")
+
+                                # --- Store in Memory for Merging ---
+                                avg_obj = AveragedScan(avg_A, avg_B, avg_AB, first_scan.metadata)
+                                st.session_state.averaged_scans[os.path.basename(output_root)] = avg_obj
+
+                                st.success(f"Saved and stored in memory: `{os.path.basename(output_root)}`")
+                                st.balloons()
+                            except Exception as e: st.error(f"Error during saving: {e}")
                 else: st.warning("No scans selected.")
+
+# --- TAB 3: MERGING ---
+with tab_merging:
+    if not st.session_state.averaged_scans:
+        st.info("No averaged scans found in memory. Please average and save scans in Tab 2 first.")
+    else:
+        st.header("Merge Two Scans Along Real Time Axis")
+        st.markdown("Select two scans to merge along the real time axis. The transition region will be smoothly averaged.")
+        
+        # --- Source Selection ---
+        source_opt = st.radio("Source of Scans:", ["Averaged Scans (Memory)", "All Loaded Datasets"], horizontal=True)
+        
+        col_m1, col_m2 = st.columns(2)
+        if source_opt == "Averaged Scans (Memory)":
+            if not st.session_state.averaged_scans:
+                st.warning("No averaged scans in memory. Use Tab 2 first or switch source.")
+                avg_list = []
+            else:
+                avg_list = list(st.session_state.averaged_scans.keys())
+        else:
+            avg_list = list(st.session_state.dataset_list)
+            
+        scan1_key = col_m1.selectbox("Select Scan 1 (Earlier)", options=avg_list, format_func=os.path.basename, key="merge_scan1")
+        scan2_key = col_m2.selectbox("Select Scan 2 (Later)", options=avg_list, format_func=os.path.basename, key="merge_scan2")
+
+        st.subheader("Optional Calibration")
+        c_cal1, c_cal2 = st.columns([1, 4])
+        if c_cal1.button("📁 Browse Calibration", width="stretch"):
+            cal_path = select_file("Select Calibration File")
+            if cal_path: st.session_state.merge_calib = cal_path
+        
+        st.session_state.merge_calib = c_cal2.text_input("Calibration File Path", value=st.session_state.get('merge_calib', ''))
+
+        # Clear preview if selections change
+        if st.session_state.get('last_merge_pair') != (scan1_key, scan2_key, st.session_state.get('merge_calib'), source_opt):
+            st.session_state.merged_output = None
+            st.session_state.last_merge_pair = (scan1_key, scan2_key, st.session_state.get('merge_calib'), source_opt)
+
+        if scan1_key and scan2_key:
+            if source_opt == "Averaged Scans (Memory)":
+                s1 = st.session_state.averaged_scans[scan1_key]
+                s2 = st.session_state.averaged_scans[scan2_key]
+            else:
+                # We need to wrap or ensure THzExp has apply_calibration
+                # For safety, let's create AveragedScan objects from them
+                d1 = st.session_state.datasets[scan1_key]['scan_corrected']
+                d2 = st.session_state.datasets[scan2_key]['scan_corrected']
+                s1 = AveragedScan(d1.A, d1.B, d1.AB, d1.metadata)
+                s2 = AveragedScan(d2.A, d2.B, d2.AB, d2.metadata)
+            
+            # Apply calibration if requested
+            if st.session_state.get('merge_calib'):
+                with st.spinner("Applying calibration..."):
+                    s1.apply_calibration(st.session_state.merge_calib)
+                    s2.apply_calibration(st.session_state.merge_calib)
+            
+            # Reconstruct time relative to scan start (0 to duration)
+            # This is necessary because s1.A['time'] might be zeroed at peak.
+            t1_rel = s1.A['time'].values - s1.A['time'].values[0]
+            t2_rel = s2.A['time'].values - s2.A['time'].values[0]
+            
+            # Use user-defined factor: -stage (mm) / 0.1499 -> ps
+            offset1 = -float(s1.metadata['stage2']) / 0.1499
+            offset2 = -float(s2.metadata['stage2']) / 0.1499
+            
+            t1_raw = t1_rel + offset1
+            t2_raw = t2_rel + offset2
+            
+            # Global shift so start of scan is 0
+            t_min_abs = min(t1_raw.min(), t2_raw.min())
+            t1_abs = t1_raw - t_min_abs
+            t2_abs = t2_raw - t_min_abs
+            
+            st.info(f"Scan 1: {t1_abs.min():.2f} to {t1_abs.max():.2f} ps | Scan 2: {t2_abs.min():.2f} to {t2_abs.max():.2f} ps")
+            
+            # Transition boundaries (intersection of the two windows)
+            t_start_overlap = max(t1_abs.min(), t2_abs.min())
+            t_end_overlap = min(t1_abs.max(), t2_abs.max())
+
+            if t_start_overlap >= t_end_overlap:
+                st.warning("No overlap detected between the two scans.")
+            else:
+                st.success(f"Overlap region detected: {t_start_overlap:.2f} to {t_end_overlap:.2f} ps")
+            
+            if st.button("🚀 Preview Merge", type="secondary", width="stretch"):
+                with st.spinner("Computing merge..."):
+                    try:
+                        # 1. Common time axis
+                        dt = np.mean(np.diff(t1_abs))
+                        t_merged = np.arange(0, max(t1_abs.max(), t2_abs.max()) + dt/2, dt)
+                        
+                        # 2. Smooth weighting ramp
+                        def get_weight(t):
+                            if t <= t_start_overlap: return 0.0
+                            if t >= t_end_overlap: return 1.0
+                            return (t - t_start_overlap) / (t_end_overlap - t_start_overlap)
+                        
+                        weights = np.array([get_weight(t) for t in t_merged])
+                        tau_cols = s1.A.columns[1:]
+                        merged_results = {}
+                        
+                        for ch_name in ['A', 'B', 'AB']:
+                            f1 = interp1d(t1_abs, getattr(s1, ch_name).drop(columns='time').values, axis=0, bounds_error=False, fill_value=0)
+                            f2 = interp1d(t2_abs, getattr(s2, ch_name).drop(columns='time').values, axis=0, bounds_error=False, fill_value=0)
+                            
+                            w_broadcast = weights[:, np.newaxis]
+                            merged_data = (1 - w_broadcast) * f1(t_merged) + w_broadcast * f2(t_merged)
+                            
+                            df_merged = pd.DataFrame(merged_data, columns=tau_cols)
+                            df_merged.insert(0, 'time', t_merged)
+                            merged_results[ch_name] = df_merged
+                            
+                        # Store in session state for plotting and later saving
+                        st.session_state.merged_output = {
+                            'channels': merged_results,
+                            't_axis': t_merged,
+                            'weights': weights,
+                            'overlap': (t_start_overlap, t_end_overlap),
+                            's1_name': scan1_key,
+                            's2_name': scan2_key,
+                            't1_plot': t1_abs,
+                            't2_plot': t2_abs
+                        }
+                    except Exception as e: st.error(f"Merge math failed: {e}")
+
+            if st.session_state.get('merged_output') is not None:
+                mo = st.session_state.merged_output
+                st.divider()
+                st.subheader("Visual Inspection (Nonlinear Channel)")
+                
+                # Create a 1x3 comparison of the NL channel
+                fig_comp = make_subplots(rows=1, cols=3, subplot_titles=[f"Scan 1: {mo['s1_name']}", f"Scan 2: {mo['s2_name']}", "Merged Extended Scan"],
+                                         shared_yaxes=True, horizontal_spacing=0.05)
+                
+                # Calculate NL for the original scans
+                nl1 = s1.NL.drop(columns='time').values.T
+                nl2 = s2.NL.drop(columns='time').values.T
+                # Calculate NL for the merged scan
+                nl_merged = (mo['channels']['AB'].drop(columns='time').values - mo['channels']['A'].drop(columns='time').values - mo['channels']['B'].drop(columns='time').values).T
+                
+                vmax = max(np.max(np.abs(nl1)), np.max(np.abs(nl2)), np.max(np.abs(nl_merged)))
+                tau_axis = s1.NL.columns[1:].astype(float)
+
+                fig_comp.add_trace(go.Heatmap(z=nl1, x=mo['t1_plot'], y=tau_axis, colorscale='RdBu_r', zmin=-vmax, zmax=vmax, coloraxis="coloraxis"), row=1, col=1)
+                fig_comp.add_trace(go.Heatmap(z=nl2, x=mo['t2_plot'], y=tau_axis, colorscale='RdBu_r', zmin=-vmax, zmax=vmax, coloraxis="coloraxis"), row=1, col=2)
+                fig_comp.add_trace(go.Heatmap(z=nl_merged, x=mo['t_axis'], y=tau_axis, colorscale='RdBu_r', zmin=-vmax, zmax=vmax, coloraxis="coloraxis"), row=1, col=3)
+                
+                # Add vertical lines for overlap
+                t_low, t_high = mo['overlap']
+                for c in [1, 2, 3]:
+                    fig_comp.add_vline(x=t_low, line_dash="dash", line_color="black", row=1, col=c)
+                    fig_comp.add_vline(x=t_high, line_dash="dash", line_color="black", row=1, col=c)
+
+                fig_comp.update_layout(height=400, template="plotly_white", coloraxis=dict(colorscale='RdBu_r', colorbar_title="NL Amp"), margin=dict(t=30, b=0))
+                fig_comp.update_xaxes(title_text="Shifted Time t (ps)")
+                fig_comp.update_yaxes(title_text="Delay τ (ps)", col=1)
+                st.plotly_chart(fig_comp, width="stretch")
+                
+                st.divider()
+                st.subheader("Final Export")
+                output_name = st.text_input("Merged Output Filename", value=f"Merged_{mo['s1_name']}_{mo['s2_name']}")
+                
+                if st.button("💾 Save Merged Scans", type="primary", width="stretch"):
+                    with st.spinner("Saving..."):
+                        try:
+                            # Use folder of first scan as default
+                            save_dir = os.path.dirname(st.session_state.dataset_list[0])
+                            for ch, df in mo['channels'].items():
+                                path = os.path.join(save_dir, f"{output_name}_{ch}.csv")
+                                # Try to find a header from any original file in dataset_list
+                                header = ""
+                                candidate = f"{st.session_state.dataset_list[0]}_{ch}.csv"
+                                if os.path.exists(candidate):
+                                    with open(candidate, 'r') as f: header = f.readline().strip()
+                                
+                                data_to_write = df.drop(columns='time').values.T
+                                num_cols = data_to_write.shape[1]
+                                
+                                # Update header metadata
+                                if header:
+                                    parts = header.split(',')
+                                    new_parts = []
+                                    for p in parts:
+                                        p_low = p.lower()
+                                        if "points" in p_low:
+                                            label = p.split(':')[0]
+                                            new_parts.append(f"{label}:{num_cols}")
+                                        elif "stage2" in p_low:
+                                            label = p.split(':')[0]
+                                            new_parts.append(f"{label}:0.0")
+                                        else:
+                                            new_parts.append(p)
+                                    header = ",".join(new_parts)
+                                    
+                                    # Pad header with commas to match data columns
+                                    current_commas = header.count(',')
+                                    needed_commas = num_cols - 1
+                                    if needed_commas > current_commas:
+                                        header += "," * (needed_commas - current_commas)
+                                
+                                np.savetxt(path, data_to_write, delimiter=',', header=header, comments='')
+                            st.success(f"Files saved successfully in `{save_dir}`")
+                            st.balloons()
+                        except Exception as e: st.error(f"Save failed: {e}")
