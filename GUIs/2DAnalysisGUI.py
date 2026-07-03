@@ -161,7 +161,7 @@ def get_2d_projections(scan, value_to_plot, norm_method='None'):
             mapped = get_mapped_1d_fft(scan, avg_fft)
             conj = np.conj(mapped)[np.newaxis, :]
             mag_sq = (np.abs(mapped)**2)[np.newaxis, :]
-            z_comp = (z_comp * conj) / mag_sq
+            z_comp = 2 * (z_comp * conj) / mag_sq
     elif norm_ch and 'Power' in norm_method:
         avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
         if avg_fft is not None:
@@ -589,13 +589,13 @@ with tab1:
                 use_calib = st.session_state['apply_calibration'] and os.path.exists(calib_path)
                 if use_calib:
                     st.success(f"Calibration file found and applied: `{calib_path}`")
-                    scan = THzExp(st.session_state.base_name, calibration_file=calib_path)
+                    scan = THzExp(st.session_state.base_name, calibration_file=calib_path, verbose=False)
                 else:
                     if st.session_state['apply_calibration']:
                         st.warning("No calibration.csv found in directory. Proceeding without calibration.")
                     else:
                         st.info("Proceeding without calibration (disabled by user).")
-                    scan = THzExp(st.session_state.base_name, calibration_file=None)
+                    scan = THzExp(st.session_state.base_name, calibration_file=None, verbose=False)
                 st.session_state.scan = scan
 
                 # Set dynamic defaults for Tab 3 (Leak Subtraction)
@@ -733,7 +733,7 @@ with tab2:
                     calib_path = os.path.join(base_dir, "calibration.csv")
                     use_calib_ref = st.session_state['apply_calibration'] and os.path.exists(calib_path)
 
-                    ref_scan = THzExp(st.session_state.ref_base_name, calibration_file=calib_path if use_calib_ref else None, shift_times=True)
+                    ref_scan = THzExp(st.session_state.ref_base_name, calibration_file=calib_path if use_calib_ref else None, shift_times=True, verbose=False)
 
                     ref_fft_A, _ = do_fft_all_taus(ref_scan.A, window=w_type_backend, 
                                             min_time=st.session_state['fft_min_time'], 
@@ -842,7 +842,7 @@ with tab2:
                     
                     # Absorption
                     if st.session_state.get("tds_is_reflection", False):
-                        print('In reflection')
+                        # print('In reflection')
                         st.subheader("THz-TDS in Reflection", help='Using exact equations for thick slab.')
                         fig_opt = plotly_optical_constants(st.session_state.fft_A['freq'], T_A, T_B, uirev_val, max_freq_tab2)
                         st.plotly_chart(fig_opt, width="stretch", key="tab2_optical_constants_plot")
@@ -856,8 +856,15 @@ with tab2:
                         alpha_A = -np.log(np.clip(T_A[1], eps, None))
                         alpha_B = -np.log(np.clip(T_B[1], eps, None))
                         
+                        # Reference FFT logs
+                        ref_alpha_A = np.log(np.clip(ref_fft_A_arr[1], eps, None))
+                        ref_alpha_B = np.log(np.clip(ref_fft_B_arr[1], eps, None))
+                        
                         fig_abs.add_trace(go.Scatter(x=st.session_state.fft_A['freq'], y=alpha_A, name='THz A', line=dict(color='red')))
                         fig_abs.add_trace(go.Scatter(x=st.session_state.fft_A['freq'], y=alpha_B, name='THz B', line=dict(color='blue')))
+                        
+                        fig_abs.add_trace(go.Scatter(x=ref_fft_A_arr[0], y=ref_alpha_A, name='Ref A (log FFT)', line=dict(color='red', dash='dash'), opacity=0.4))
+                        fig_abs.add_trace(go.Scatter(x=ref_fft_B_arr[0], y=ref_alpha_B, name='Ref B (log FFT)', line=dict(color='blue', dash='dash'), opacity=0.4))
 
                         fig_abs.update_layout(
                             xaxis_title="Frequency (THz)", yaxis_title="-ln(|T|)",
@@ -1109,7 +1116,7 @@ with tab5:
                         mapped = get_mapped_1d_fft(scan, avg_fft)
                         conj = np.conj(mapped)[np.newaxis, :]
                         mag_sq = (np.abs(mapped)**2)[np.newaxis, :]
-                        z_comp = (z_comp * conj) / mag_sq
+                        z_comp = 2 * (z_comp * conj) / mag_sq
                 elif norm_ch and 'Power' in norm_method_t5:
                     avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
                     if avg_fft is not None:
@@ -1275,7 +1282,7 @@ with tab6:
                     mapped = get_mapped_1d_fft(scan, avg_fft)
                     conj = np.conj(mapped)[np.newaxis, :]
                     mag_sq = (np.abs(mapped)**2)[np.newaxis, :]
-                    z_comp_cs = (z_comp_cs * conj) / mag_sq
+                    z_comp_cs = 2 * (z_comp_cs * conj) / mag_sq
             elif norm_ch and 'Power' in norm_method_t6:
                 avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
                 if avg_fft is not None:
@@ -1531,27 +1538,27 @@ with tab7:
                         elif t7_vtoplot == 'Imaginary': z_final = np.imag(z_complex)
                         elif t7_vtoplot == 'Phase': z_final = np.angle(z_complex)
 
-                    c_tf_plot, c_tf_ctrl = st.columns([8.5, 1.5])
-                    with c_tf_ctrl:
-                        st.markdown("<br><br>", unsafe_allow_html=True)
-                        v_mx = st.number_input("vmax", value=float(np.nanmax(np.abs(z_final))), step=0.1, key="t7_tf_vmax")
-                        v_mn = st.number_input("vmin", value=-v_mx if t7_vtoplot in ['Real', 'Imaginary'] else 0.0, step=0.1, key="t7_tf_vmin")
-                    with c_tf_plot:
-                        fig_tf = go.Figure(data=go.Heatmap(
-                            z=z_final, x=freqs_t7, y=taus_t7, 
-                            colorscale=get_plotly_cmap('bwr' if t7_vtoplot in ['Real', 'Imaginary'] else 'jet'), zmin=v_mn, zmax=v_mx,
-                            hovertemplate="ν_t: %{x:.2f} THz<br>τ: %{y:.2f} ps<br>Value: %{z:.4f}<extra></extra>"
-                        ))
-                        
-                        # Draw slice lines on the map
-                        for item in st.session_state.t7_cs_taus:
-                            fig_tf.add_hline(y=item['tau'], line_dash="dash", line_color=item['color'], line_width=2)
-                        for item in st.session_state.t7_cs_vts:
-                            fig_tf.add_vline(x=item['vt'], line_dash="dash", line_color=item['color'], line_width=2)
+                        c_tf_plot, c_tf_ctrl = st.columns([8.5, 1.5])
+                        with c_tf_ctrl:
+                            st.markdown("<br><br>", unsafe_allow_html=True)
+                            v_mx = st.number_input("vmax", value=float(np.nanmax(np.abs(z_final))), step=0.1, key="t7_tf_vmax")
+                            v_mn = st.number_input("vmin", value=-v_mx if t7_vtoplot in ['Real', 'Imaginary'] else 0.0, step=0.1, key="t7_tf_vmin")
+                        with c_tf_plot:
+                            fig_tf = go.Figure(data=go.Heatmap(
+                                z=z_final, x=freqs_t7, y=taus_t7, 
+                                colorscale=get_plotly_cmap('bwr' if t7_vtoplot in ['Real', 'Imaginary'] else 'jet'), zmin=v_mn, zmax=v_mx,
+                                hovertemplate="ν_t: %{x:.2f} THz<br>τ: %{y:.2f} ps<br>Value: %{z:.4f}<extra></extra>"
+                            ))
                             
-                        fig_tf.update_layout(title=tf_title, xaxis_title="Probe frequency ν_t (THz)", yaxis_title="Excitation delay τ (ps)", height=450, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
-                        fig_tf.update_xaxes(range=[0, max_p_freq])
-                        st.plotly_chart(fig_tf, width="stretch")
+                            # Draw slice lines on the map
+                            for item in st.session_state.t7_cs_taus:
+                                fig_tf.add_hline(y=item['tau'], line_dash="dash", line_color=item['color'], line_width=2)
+                            for item in st.session_state.t7_cs_vts:
+                                fig_tf.add_vline(x=item['vt'], line_dash="dash", line_color=item['color'], line_width=2)
+                                
+                            fig_tf.update_layout(title=tf_title, xaxis_title="Probe frequency ν_t (THz)", yaxis_title="Excitation delay τ (ps)", height=450, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
+                            fig_tf.update_xaxes(range=[0, max_p_freq])
+                            st.plotly_chart(fig_tf, width="stretch")
 
                 # --- 1D TIME-FREQ CROSS SECTIONS ---
                 if hasattr(scan, 'filtered_tf_df') and scan.filtered_tf_df is not None:
@@ -1891,7 +1898,9 @@ with tab9:
                             avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
                             if avg_fft is not None:
                                 mapped = get_mapped_1d_fft(scan, avg_fft)
-                                z_comp = (z_comp * np.conj(mapped)[np.newaxis, :]) / (np.abs(mapped)**2)[np.newaxis, :]
+                                conj = np.conj(mapped)[np.newaxis, :]
+                                mag_sq = (np.abs(mapped)**2)[np.newaxis, :]
+                                z_comp = 2 * (z_comp * conj) / mag_sq
                         elif norm_ch and 'Power' in norm_meth:
                             avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
                             if avg_fft is not None:
@@ -1974,7 +1983,9 @@ with tab9:
                             avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
                             if avg_fft is not None:
                                 mapped = get_mapped_1d_fft(scan, avg_fft)
-                                z_comp_cs = (z_comp_cs * np.conj(mapped)[np.newaxis, :]) / (np.abs(mapped)**2)[np.newaxis, :]
+                                conj = np.conj(mapped)[np.newaxis, :]
+                                mag_sq = (np.abs(mapped)**2)[np.newaxis, :]
+                                z_comp_cs = 2 * (z_comp_cs * conj) / mag_sq
                         elif norm_ch and 'Power' in norm_meth6:
                             avg_fft = getattr(scan, f'fft_{norm_ch}_avg', None)
                             if avg_fft is not None:

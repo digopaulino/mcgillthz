@@ -186,9 +186,9 @@ def update_dataset_flags(base_path):
 def auto_correct_dataset(base_path, threshold_corr, amp_tolerance=0.5, N=50, scan_orig=None):
     """Runs the correction pipeline on a single dataset automatically."""
     if scan_orig is None:
-        scan_orig = THzExp(base_path, shift_times=True) 
+        scan_orig = THzExp(base_path, shift_times=True, verbose=False) 
     flip_indices, flip_types = scan_orig.detect_flips(threshold_corr=threshold_corr, amp_tolerance=amp_tolerance, N=N)
-    scan_corrected = THzExp(base_path, shift_times=True)
+    scan_corrected = THzExp(base_path, shift_times=True, verbose=False)
     
     if len(flip_indices) == 0:
         return {
@@ -209,7 +209,7 @@ def auto_correct_dataset(base_path, threshold_corr, amp_tolerance=0.5, N=50, sca
             'is_saved': False, 'noisy': False, 'cleared': False
         }
 
-def plotly_2x2_grid(scan, title):
+def plotly_2x2_grid(scan, title, vmax_linear=None, vmax_nl=None):
     """Renders a 2x2 interactive grid using Plotly."""
     fig = make_subplots(rows=2, cols=2, subplot_titles=['AB', 'Nonlinear', 'A', 'B'], 
                         shared_xaxes=True, shared_yaxes=True, 
@@ -218,18 +218,27 @@ def plotly_2x2_grid(scan, title):
     positions = [(1,1), (1,2), (2,1), (2,2)]
     t = dfs[0]['time'].values
     tau = dfs[0].columns[1:].astype(float)
+    
+    # Calculate fallback vmax if not provided
+    if vmax_linear is None or vmax_linear <= 0:
+        vmax_linear = max(np.nanmax(np.abs(scan.AB.drop(columns='time').values)),
+                          np.nanmax(np.abs(scan.A.drop(columns='time').values)),
+                          np.nanmax(np.abs(scan.B.drop(columns='time').values)))
+    if vmax_nl is None or vmax_nl <= 0:
+        vmax_nl = np.nanmax(np.abs(scan.NL.drop(columns='time').values))
+
     for i, df in enumerate(dfs):
         data = df.drop(columns='time').values.T
-        vmax_abs = np.max(np.abs(data))
         fig.add_trace(go.Heatmap(
-            z=data, x=t, y=tau, colorscale='RdBu_r', zmin=-vmax_abs, zmax=vmax_abs,
+            z=data, x=t, y=tau, colorscale='RdBu_r',
             coloraxis="coloraxis" if i != 1 else "coloraxis2",
             hovertemplate="Time: %{x:.2f} ps<br>Delay: %{y:.2f} ps<br>Field: %{z:.4f}<extra></extra>"
         ), row=positions[i][0], col=positions[i][1])
+        
     fig.update_layout(
         title_text=title, height=550, template="plotly_white",
-        coloraxis=dict(colorscale='RdBu_r', showscale=False),
-        coloraxis2=dict(colorscale='RdBu_r', showscale=False),
+        coloraxis=dict(colorscale='RdBu_r', showscale=False, cmin=-vmax_linear, cmax=vmax_linear),
+        coloraxis2=dict(colorscale='RdBu_r', showscale=False, cmin=-vmax_nl, cmax=vmax_nl),
         margin=dict(t=40, b=10, l=10, r=10)
     )
     fig.update_xaxes(title_text="THz time t (ps)", row=2)
@@ -251,8 +260,8 @@ if st.sidebar.button("📁 Browse and Load Data", type="primary", width="stretch
                 calib_path = os.path.join(base_dir, "calibration.csv")
                 calib_to_use = calib_path if os.path.exists(calib_path) else None
                 
-                scan_orig = THzExp(base, calibration_file=calib_to_use, shift_times=True)
-                scan_corr = THzExp(base, calibration_file=calib_to_use, shift_times=True)
+                scan_orig = THzExp(base, calibration_file=calib_to_use, shift_times=True, verbose=False)
+                scan_corr = THzExp(base, calibration_file=calib_to_use, shift_times=True, verbose=False)
                 st.session_state.datasets[base] = {
                     'scan_original': scan_orig, 'scan_corrected': scan_corr,
                     'flips': [], 'pending_flips': [],
@@ -269,9 +278,14 @@ if st.sidebar.button("📁 Browse and Load Data", type="primary", width="stretch
         st.session_state.current_base_path = bases[0] if bases else None
         st.rerun()
 
+st.sidebar.divider()
+st.sidebar.header("2. Global Plot Limits")
+vmax_lin_global = st.sidebar.number_input("vmax (A, B, AB)", value=0.1, step=0.01, format="%.4f")
+vmax_nl_global = st.sidebar.number_input("vmax (Nonlinear)", value=0.01, step=0.001, format="%.4f")
+
 if st.session_state.dataset_list:
     st.sidebar.divider()
-    st.sidebar.header("2. Dataset Selection")
+    st.sidebar.header("3. Dataset Selection")
     h1, h2, h3 = st.sidebar.columns([12, 1, 1], gap="small")
     h2.markdown('<p class="sidebar-header">⚠️</p>', unsafe_allow_html=True)
     h3.markdown('<p class="sidebar-header">🔒</p>', unsafe_allow_html=True)
@@ -363,7 +377,7 @@ with tab_correction:
                     
                     st.markdown("<br>", unsafe_allow_html=True)
                     if st.button("🚀 Correct Scan", type="primary", width="stretch"):
-                        scan_corr = THzExp(selected_base_path, shift_times=True)
+                        scan_corr = THzExp(selected_base_path, shift_times=True, verbose=False)
                         final_flips = []
                         for pf in data['pending_flips']:
                             if pf['selected']:
@@ -403,10 +417,10 @@ with tab_correction:
             col_bef, col_aft = st.columns(2)
             with col_bef:
                 st.markdown("**Original Data**")
-                st.plotly_chart(plotly_2x2_grid(data['scan_original'], "Raw Data"), width="stretch")
+                st.plotly_chart(plotly_2x2_grid(data['scan_original'], "Raw Data", vmax_linear=vmax_lin_global, vmax_nl=vmax_nl_global), width="stretch")
             with col_aft:
                 st.markdown("**Final Data**")
-                st.plotly_chart(plotly_2x2_grid(data['scan_corrected'], "Corrected Data"), width="stretch")
+                st.plotly_chart(plotly_2x2_grid(data['scan_corrected'], "Corrected Data", vmax_linear=vmax_lin_global, vmax_nl=vmax_nl_global), width="stretch")
 
 # --- TAB 2: AVERAGING ---
 with tab_averaging:
@@ -655,12 +669,13 @@ with tab_merging:
                 # Calculate NL for the merged scan
                 nl_merged = (mo['channels']['AB'].drop(columns='time').values - mo['channels']['A'].drop(columns='time').values - mo['channels']['B'].drop(columns='time').values).T
                 
-                vmax = max(np.max(np.abs(nl1)), np.max(np.abs(nl2)), np.max(np.abs(nl_merged)))
+                # Use global vmax if set, otherwise calculate local max
+                vmax_comp = vmax_nl_global if (vmax_nl_global is not None and vmax_nl_global > 0) else max(np.nanmax(np.abs(nl1)), np.nanmax(np.abs(nl2)), np.nanmax(np.abs(nl_merged)))
                 tau_axis = s1.NL.columns[1:].astype(float)
 
-                fig_comp.add_trace(go.Heatmap(z=nl1, x=mo['t1_plot'], y=tau_axis, colorscale='RdBu_r', zmin=-vmax, zmax=vmax, coloraxis="coloraxis"), row=1, col=1)
-                fig_comp.add_trace(go.Heatmap(z=nl2, x=mo['t2_plot'], y=tau_axis, colorscale='RdBu_r', zmin=-vmax, zmax=vmax, coloraxis="coloraxis"), row=1, col=2)
-                fig_comp.add_trace(go.Heatmap(z=nl_merged, x=mo['t_axis'], y=tau_axis, colorscale='RdBu_r', zmin=-vmax, zmax=vmax, coloraxis="coloraxis"), row=1, col=3)
+                fig_comp.add_trace(go.Heatmap(z=nl1, x=mo['t1_plot'], y=tau_axis, colorscale='RdBu_r', coloraxis="coloraxis"), row=1, col=1)
+                fig_comp.add_trace(go.Heatmap(z=nl2, x=mo['t2_plot'], y=tau_axis, colorscale='RdBu_r', coloraxis="coloraxis"), row=1, col=2)
+                fig_comp.add_trace(go.Heatmap(z=nl_merged, x=mo['t_axis'], y=tau_axis, colorscale='RdBu_r', coloraxis="coloraxis"), row=1, col=3)
                 
                 # Add vertical lines for overlap
                 t_low, t_high = mo['overlap']
@@ -668,7 +683,9 @@ with tab_merging:
                     fig_comp.add_vline(x=t_low, line_dash="dash", line_color="black", row=1, col=c)
                     fig_comp.add_vline(x=t_high, line_dash="dash", line_color="black", row=1, col=c)
 
-                fig_comp.update_layout(height=400, template="plotly_white", coloraxis=dict(colorscale='RdBu_r', colorbar_title="NL Amp"), margin=dict(t=30, b=0))
+                fig_comp.update_layout(height=400, template="plotly_white", 
+                                       coloraxis=dict(colorscale='RdBu_r', colorbar_title="NL Amp", cmin=-vmax_comp, cmax=vmax_comp), 
+                                       margin=dict(t=30, b=0))
                 fig_comp.update_xaxes(title_text="Shifted Time t (ps)")
                 fig_comp.update_yaxes(title_text="Delay τ (ps)", col=1)
                 st.plotly_chart(fig_comp, width="stretch")

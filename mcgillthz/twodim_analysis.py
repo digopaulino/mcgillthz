@@ -202,7 +202,7 @@ def fit_chi2_NL(NL_df, A_df, B_df, tau_min, tau_max, t_min, t_max, C0=5e-4, meth
     return df_out, [C_amp, C_phase]    
 
 
-def fit_chi23_NL(NL_df, A_df, B_df, tau_min, tau_max, t_min, t_max, C1=5e-4, C2=1e-4, C3=1e-4, method='Powell'):
+def fit_chi23_NL(NL_df, A_df, B_df, tau_min, tau_max, t_min, t_max, C1=5e-6, C2=1e-4, C3=1e-4, method='Powell'):
     ts = NL_df['time'].values
     taus = NL_df.columns[1:].astype(float)  
 
@@ -720,7 +720,7 @@ def apply_2d_gaussian_filter(scan, center_t, center_tau, fwhm_t, fwhm_tau):
 
 
 class THzExp:
-    def __init__(self, name, calibration_file=None, shift_times=True):
+    def __init__(self, name, calibration_file=None, shift_times=True, time_window_pct=0.75, verbose=True):
         """
         Initialize a 2D THz Experiment instance.
         
@@ -737,8 +737,14 @@ class THzExp:
         # Load all four dataframes
         self.NL, self.AB, self.A, self.B = self._get_all_channels()
 
-        # Definying t0 and tau0 by looking at maximum AB signal
-        self.t0_index, self.tau0_index = np.unravel_index(np.argmax(np.abs(self.AB.drop(columns='time').values)), self.AB.drop(columns='time').values.shape)
+        # Definying t0 and tau0 by looking at maximum AB signal, within a given time interval from the middle pixel
+        AB_data = self.AB.drop(columns='time').values
+        r_start = int(max(0, (AB_data.shape[0] * (1-time_window_pct)) // 2))
+        r_end = int(min(AB_data.shape[0], (AB_data.shape[0] * (1+time_window_pct)) // 2))
+        
+        local_t0, self.tau0_index = np.unravel_index(np.argmax(np.abs(AB_data[r_start:r_end, :])), AB_data[r_start:r_end, :].shape)
+        self.t0_index = int(r_start + local_t0)
+
         if shift_times:
             self._shift_times()
 
@@ -747,7 +753,8 @@ class THzExp:
         self.freq_t = None
         self.freq_tau = None
 
-        self.summary()
+        if verbose:
+            self.summary()
 
 
 
@@ -880,7 +887,6 @@ class THzExp:
                                                                     t0_index=t0_index, tau0_index=tau0_index,
                                                                     Nt=Nt, Ntau=Ntau)
 
-        print("2D FFT computed and stored in class properties.")
 
 
 

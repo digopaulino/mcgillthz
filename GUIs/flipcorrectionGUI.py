@@ -123,9 +123,9 @@ def update_dataset_flags(base_path):
 def auto_correct_dataset(base_path, threshold_corr, amp_tolerance=0.5, N=50, scan_orig=None):
     """Runs the correction pipeline on a single dataset automatically."""
     if scan_orig is None:
-        scan_orig = THzExp(base_path, shift_times=True) 
+        scan_orig = THzExp(base_path, shift_times=True, verbose=False) 
     flip_indices, flip_types = scan_orig.detect_flips(threshold_corr=threshold_corr, amp_tolerance=amp_tolerance, N=N)
-    scan_corrected = THzExp(base_path, shift_times=True)
+    scan_corrected = THzExp(base_path, shift_times=True, verbose=False)
     
     if len(flip_indices) == 0:
         return {
@@ -179,8 +179,8 @@ if st.sidebar.button("📁 Browse and Load Data", type="primary", width="stretch
         base = extract_basename(path)
         st.session_state.datasets = {} 
         try:
-            scan_orig = THzExp(base, shift_times=True)
-            scan_corr = THzExp(base, shift_times=True)
+            scan_orig = THzExp(base, shift_times=True, verbose=False)
+            scan_corr = THzExp(base, shift_times=True, verbose=False)
             st.session_state.datasets[base] = {
                 'scan_original': scan_orig, 'scan_corrected': scan_corr,
                 'flips': [], 'pending_flips': [],
@@ -285,7 +285,7 @@ else:
             
             st.markdown("<br>", unsafe_allow_html=True)
             if st.button("🚀 Correct Scan", type="primary", width="stretch"):
-                scan_corr = THzExp(selected_base_path, shift_times=True)
+                scan_corr = THzExp(selected_base_path, shift_times=True, verbose=False)
                 final_flips = []
                 for pf in data['pending_flips']:
                     if pf['selected']:
