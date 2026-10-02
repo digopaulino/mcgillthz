@@ -1,6 +1,6 @@
 
 import numpy as np  # type: ignore
-from scipy.optimize import curve_fit, minimize # type: ignore
+from scipy.optimize import curve_fit, minimize, OptimizeWarning # type: ignore
 from scipy.interpolate import PchipInterpolator  # type: ignore
 
 from .fft_utils import *
@@ -35,7 +35,10 @@ def get_T_tds(ref_td, ref_fft, samp_td, samp_fft, freqs_for_fit=[2, 4], min_freq
     phi0_ref, phi0_samp = 2*np.pi*ref_fft[0]*t0_ref, 2*np.pi*samp_fft[0]*t0_samp
     dphi0_reduced = np.unwrap( np.angle(np.exp(1J*(samp_fft[2] - phi0_samp))) - np.angle(np.exp(1J*(ref_fft[2] - phi0_ref))  ) )   
     mask = (freq < freqs_for_fit[1]) & (freq > freqs_for_fit[0])
-    pars, _ = curve_fit(lambda x, a, b: a * x + b, freq[mask], dphi0_reduced[mask])    # Fit phase to a linear function to remove offset
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", OptimizeWarning)
+        pars, _ = curve_fit(lambda x, a, b: a * x + b, freq[mask], dphi0_reduced[mask])    # Fit phase to a linear function to remove offset
     phase0 = dphi0_reduced - 2 * np.pi * round(pars[1] / (2 * np.pi))
     phase = phase0 - phi0_ref + phi0_samp + phase_offset
     
@@ -50,6 +53,47 @@ def get_T_tds(ref_td, ref_fft, samp_td, samp_fft, freqs_for_fit=[2, 4], min_freq
         T = np.array([freq, T_amp, phase])
     
     return T[:, (T[0]>min_freq) & (T[0]<max_freq)]
+
+
+def get_R_tds(ref_td, ref_fft, samp_td, samp_fft, freqs_for_fit=[1, 1.7], min_freq=0, max_freq=np.inf, offset_sub=False):
+    """
+    Calculate the reflection function T(ω) from reference and sample time-domain and frequency-domain data. Requires same frequencies
+    for both reference and sample data. The unwrapping procedure here is simpler than in transmission (as described in the Jepsen paper)
+
+    Parameters:
+    ref_td (ndarray): 2D array with time-domain data for the reference.
+    ref_fft (ndarray): 2D array with frequency-domain data for the reference.
+    samp_td (ndarray): 2D array with time-domain data for the sample.
+    samp_fft (ndarray): 2D array with frequency-domain data for the sample.
+    freqs_for_fit (list, optional): List containing the minimum and maximum frequencies for fitting. Resthralen band is good.
+
+    Returns:
+    ndarray: Array containing frequency, transmission amplitude, phase, amplitude error, and phase error.
+        If ref_fft does not contain the errors, the output also won't contain the errors.
+    """
+    freq = samp_fft[0]
+    R_amp = samp_fft[1] / ref_fft[1]  # Amplitude reflection
+
+    raw_phase = np.unwrap(samp_fft[2] - ref_fft[2])
+
+    mask = (freq < freqs_for_fit[1]) & (freq > freqs_for_fit[0])
+
+    ## Perform an offset subtraction, so that the initial phase is 0
+    _, b = np.polyfit(freq[mask], raw_phase[mask], 1)
+    if offset_sub:
+        R_phase = raw_phase - b
+    else:
+        R_phase = raw_phase - np.pi * round(b/np.pi)  # Substract so that it is within the -pi, pi range
+
+    if len(ref_fft) > 3:
+        R_amp_err = R_amp * np.sqrt((samp_fft[3] / samp_fft[1])**2 + (ref_fft[3] / ref_fft[1])**2)
+        R_phase_err = np.sqrt(samp_fft[4]**2 + ref_fft[4]**2)
+
+        R = np.array([freq, R_amp, R_phase, R_amp_err, R_phase_err])
+    else:
+        R = np.array([freq, R_amp, R_phase])
+    
+    return R[:, (R[0]>min_freq) & (R[0]<max_freq)]
 
 
 

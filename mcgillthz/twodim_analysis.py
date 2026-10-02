@@ -1,11 +1,11 @@
 import numpy as np      # type: ignore
 import pandas as pd     # type:ignore
-from scipy.optimize import minimize         # type: ignore
-from scipy.interpolate import PchipInterpolator  # type: ignore
-from scipy.signal import hilbert
+from scipy.optimize import minimize, curve_fit         # type: ignore
+from scipy.interpolate import PchipInterpolator, RectBivariateSpline, RegularGridInterpolator  # type: ignore
+from scipy.signal import hilbert, find_peaks
 from tqdm import tqdm           # type: ignore
 from numpy.fft import fft2, fftshift, fftfreq, ifftshift   # type: ignore
-from scipy.interpolate import RectBivariateSpline   # type: ignore
+
 
 
 from .fft_utils import *
@@ -33,9 +33,13 @@ def get_2d_metadata(filename):
     return metadata
 
 
-def fit_leak_NL(NL_df, A_df, tau_min, tau_max, t_min, t_max, C0=1e-3):
+def fit_leak_NL(NL_df, A_df, tau_min, tau_max, t_min, t_max, C0=1e-3, tau_step=None):
     ts = NL_df['time'].values
-    taus = NL_df.columns[1:].astype(float)  
+    if tau_step is not None:
+        zero_idx = np.argmin(np.abs(NL_df.columns[1:].astype(float)))
+        taus = (np.arange(len(NL_df.columns) - 1) - zero_idx) * tau_step
+    else:
+        taus = NL_df.columns[1:].astype(float)  
 
     t_region = (ts > t_min) & (ts < t_max)
     tau_region = (taus > tau_min) & (taus < tau_max)
@@ -72,87 +76,130 @@ def fit_leak_NL(NL_df, A_df, tau_min, tau_max, t_min, t_max, C0=1e-3):
     return df_out, [C_amp, C_phase]
 
 
-def subtract_leak_NL(df, tau_min, tau_max, t_min, t_max):
+def subtract_leak_NL(df, tau_min, tau_max, t_min, t_max, tau_step=None, corner_taper=True):
     """
-    Removes a delay-dependent leakage signal (e.g., pump scatter or EOS artifacts) 
+    Removes a delay-dependent leakage signal (e.g., pump scatter or EOS artifacts)
     by averaging the signal in a shifted time coordinate frame.
 
     This method isolates features that move linearly with the delay (tau) by:
-    1. Shifting the data for each delay step so that the feature becomes stationary 
-    (transforming from laboratory time to relative time).
-    2. Averaging the signal within a specified window (defined by tau_min/max and t_min/max) 
-    to compute the mean leakage profile.
-    3. Shifting the calculated mean profile back to the original coordinate system.
-    4. Subtracting this reconstructed background from the original data.
+    1. Selecting data within a specified time/delay window in the unshifted laboratory frame.
+    2. Shifting the data (and the window mask) for each delay step so that the feature becomes stationary.
+    3. Averaging the valid data points for each shifted time to compute the mean leakage profile.
+       Optionally applies a cosine taper in the transposed frame to suppress noise from the
+       upper-right and lower-left corners of the rectangular lab-frame window, where only a
+       reduced number of tau columns contribute to the average.
+    4. Shifting the calculated mean profile back to the original coordinate system.
+    5. Subtracting this reconstructed background from the original data.
 
     Parameters
     ----------
+    df : pandas.DataFrame
+        Input dataframe with 'time' column and tau delays as column headers.
     tau_min : float
         The minimum excitation delay (tau) to include in the averaging window.
     tau_max : float
         The maximum excitation delay (tau) to include in the averaging window.
     t_min : float
-        The lower bound of the time window in the *shifted* coordinate system. 
-        The averaging window includes times where t > t_min - tau.
+        The lower bound of the time window in the *unshifted* (laboratory) coordinate system.
     t_max : float
-        Defines the upper bound of the time window in the *shifted* coordinate system. 
-        The averaging window includes times where t > t_max - tau.
-        
-        Note: The effective window in the shifted frame is [-t_max, t_min].
-        In the laboratory frame, this corresponds to a window of [(-t_max - tau), (t_min - tau)].
+        The upper bound of the time window in the *unshifted* (laboratory) coordinate system.
+    tau_step : float, optional
+        If provided, overrides the tau axis by computing it from the column index and this step.
+    corner_taper : bool, optional
+        If True (default), applies a cosine taper in the transposed coordinate frame to the
+        rows where count_valid < count_max. This suppresses the noise introduced by the
+        upper-right and lower-left corners of the rectangular lab-frame selection window,
+        where only a few tau columns overlap and the average is noisy. The taper is a
+        half-cosine that smoothly goes from 0 (at count_valid=0) to 1 (at count_valid=count_max).
 
     Returns
     -------
-    no_bg_data : ndarray
-        The 2D spectroscopy data with the calculated leakage background subtracted. 
-        Shape matches the original data input.
+    df_out : pandas.DataFrame
+        The 2D spectroscopy data with the calculated leakage background subtracted.
+        Structured exactly like the input df.
     """
 
     ts = df['time'].values
-    taus = df.columns[1:].astype(float)
+    if tau_step is not None:
+        zero_idx = np.argmin(np.abs(df.columns[1:].astype(float)))
+        taus = (np.arange(len(df.columns) - 1) - zero_idx) * tau_step
+    else:
+        taus = df.columns[1:].astype(float)
     data = df.drop(columns='time').values
 
     t_step = ts[1] - ts[0]
-    shifted_data = np.zeros_like(data)
 
-    for j, tau in enumerate(taus):
-        shift_indices = int(round(tau / t_step))
-        column_data = data[:, j]
-        
-        if shift_indices > 0:
-            # Shift down (forward in time)
-            shifted_data[:, j] = np.roll(column_data, shift_indices)
-            shifted_data[:shift_indices, j] = 0 # Fill the gap with zeros
-        elif shift_indices < 0:
-            # Shift up (backward in time)
-            shifted_data[:, j] = np.roll(column_data, shift_indices)
-            shifted_data[shift_indices:, j] = 0 # Fill the gap with zeros
-        else:
-            shifted_data[:, j] = column_data
-
+    # Define mask in unshifted (laboratory) frame
     tau_region = (taus > tau_min) & (taus < tau_max)
     t_region = (ts > t_min) & (ts < t_max)
     mask_2d = t_region[:, np.newaxis] & tau_region[np.newaxis, :]
 
+    shifted_data = np.zeros_like(data)
+    shifted_mask = np.zeros_like(mask_2d, dtype=bool)
 
-    leak_filter = shifted_data.copy()
-    leak_filter[~mask_2d] = 0
-    avg_leak = np.mean(leak_filter[:, tau_region], axis=1)  # Makes array that has only average leak signal (t-shifted)
+    for j, tau in enumerate(taus):
+        shift_indices = int(round(tau / t_step))
+        column_data = data[:, j]
+        column_mask = mask_2d[:, j]
 
+        if shift_indices > 0:
+            # Shift down (forward in time)
+            shifted_data[:, j] = np.roll(column_data, shift_indices)
+            shifted_data[:shift_indices, j] = 0
+
+            shifted_mask[:, j] = np.roll(column_mask, shift_indices)
+            shifted_mask[:shift_indices, j] = False
+        elif shift_indices < 0:
+            # Shift up (backward in time)
+            shifted_data[:, j] = np.roll(column_data, shift_indices)
+            shifted_data[shift_indices:, j] = 0
+
+            shifted_mask[:, j] = np.roll(column_mask, shift_indices)
+            shifted_mask[shift_indices:, j] = False
+        else:
+            shifted_data[:, j] = column_data
+            shifted_mask[:, j] = column_mask
+
+    # Calculate masked average over valid tau columns
+    sum_valid = np.sum(shifted_data * shifted_mask, axis=1)
+    count_valid = np.sum(shifted_mask, axis=1)
+
+    avg_leak = np.zeros_like(ts)
+    valid_rows = count_valid > 0
+    avg_leak[valid_rows] = sum_valid[valid_rows] / count_valid[valid_rows]
+
+    # --- Corner taper in the transposed (shifted) coordinate frame ---
+    # In the transposed frame, the rectangular lab-frame window maps to a parallelogram.
+    # The count_valid profile is trapezoidal: it ramps up on the lower-left corner,
+    # stays flat at count_max in the center, then ramps back down at the upper-right corner.
+    # We apply a half-cosine taper that smoothly weights the avg_leak to 0 wherever
+    # count_valid < count_max, suppressing the noisy corner contributions without a
+    # hard discontinuity.
+    if corner_taper:
+        count_max = np.max(count_valid)
+        if count_max > 1:
+            # Normalized fill fraction in [0, 1]; 0 for empty rows, 1 for fully-filled rows
+            fill_fraction = np.where(valid_rows, count_valid / count_max, 0.0)
+            # Half-cosine taper: w = 0.5 * (1 - cos(pi * fill_fraction))
+            # => 0 when fill_fraction=0, 1 when fill_fraction=1
+            corner_weight = 0.5 * (1.0 - np.cos(np.pi * fill_fraction))
+            avg_leak *= corner_weight
+
+    # Shift back to subtract
     shifted_background = np.zeros_like(data)
     for j, tau in enumerate(taus):
         shift_indices = int(round(-tau / t_step))
         column_background = np.roll(avg_leak, shift_indices)
 
         if shift_indices > 0:
-            column_background[:shift_indices] = 0 
+            column_background[:shift_indices] = 0
         elif shift_indices < 0:
             column_background[shift_indices:] = 0
-            
+
         shifted_background[:, j] = column_background
 
     no_bg_data = data - shifted_background
-    
+
     df_out = pd.DataFrame(no_bg_data, columns=df.columns[1:])
     df_out.insert(0, 'time', ts)
     return df_out
@@ -325,7 +372,7 @@ C3: Amplitude = {np.sqrt(C3_re_opt**2 + C3_im_opt**2):.2e}, Phase = {np.arctan2(
     return df_out, result.x  
 
 
-def subtract_still_leak_NL(df, tau_min, tau_max, t_min, t_max):
+def subtract_still_leak_NL(df, tau_min, tau_max, t_min, t_max, tau_step=None):
     """
     Removes a leakage signal in the pulse that's still (e.g., pump scatter or EOS artifacts) 
     by averaging the signal.
@@ -359,7 +406,11 @@ def subtract_still_leak_NL(df, tau_min, tau_max, t_min, t_max):
     """
 
     ts = df['time'].values
-    taus = df.columns[1:].astype(float)
+    if tau_step is not None:
+        zero_idx = np.argmin(np.abs(df.columns[1:].astype(float)))
+        taus = (np.arange(len(df.columns) - 1) - zero_idx) * tau_step
+    else:
+        taus = df.columns[1:].astype(float)
     data = df.drop(columns='time').values
 
     tau_region = (taus > tau_min) & (taus < tau_max)
@@ -715,7 +766,117 @@ def apply_2d_gaussian_filter(scan, center_t, center_tau, fwhm_t, fwhm_tau):
 
 
 
-# def normalize_FFT_by_ch(NL_df, B_df, )
+def run_2d_calibration(file_path, min_time=1, max_time=18, peak_height=1.0, order=4, peak_mode='max'):
+    """
+    Performs 2D coherent THz intensity and time calibration.
+    
+    Parameters
+    ----------
+    file_path : str
+        Path to the calibration CSV file.
+    min_time : int
+        Start column index for peak extraction.
+    max_time : int
+        End column index for peak extraction.
+    peak_height : float
+        Minimum height threshold for peak detection.
+    order : int
+        Polynomial order for the intensity calibration.
+    peak_mode : str, optional
+        Peak detection mode: 'max' (default), 'min', or 'abs'.
+        
+    Returns
+    -------
+    dict
+        A dictionary containing calibration arrays and fit parameter results:
+        - 'AB_peak_pixels': list of peak pixel indices
+        - 'AB_peak_heights': normalized peak electric field heights (ndarray)
+        - 'pixels': pixel array [0..N-1] (ndarray)
+        - 'intensity_calibration': intensity calibration array (ndarray)
+        - 'times': time axis array for valid peaks (ndarray)
+        - 'pars': linear fit parameters [a, b] for time calibration (ndarray)
+        - 'time_pixel_cal': time calibration factor (ps/pixel)
+        - 'calibrated_time': time axis array for all pixels (ndarray)
+        - 'normalized_intensity': normalized intensity calibration array (ndarray)
+    """
+    # 1. Get step size from metadata
+    with open(file_path, 'r') as f:
+        line = f.readline().strip()
+
+    fields = line.split(',')
+    time_step = float(fields[1].split(':')[1]) / 1000
+
+    # 2. Import data
+    AB = pd.read_csv(file_path, header=None, skiprows=1).T
+
+    # Validate max_time
+    actual_max = min(max_time, len(AB.columns))
+
+    valid_times = []
+    AB_peak_pixels = []
+    AB_peak_heights = []     # Absolute amplitude for fit
+    AB_peak_heights_raw = [] # Raw signed amplitude
+
+    # Extract peaks
+    for idx, col in enumerate(AB.columns.values[min_time:actual_max]):
+        signal = AB[col].values
+        
+        if peak_mode == 'min':
+            search_signal = -signal
+        elif peak_mode == 'abs':
+            search_signal = np.abs(signal)
+        else: # 'max'
+            search_signal = signal
+
+        peaks, _ = find_peaks(search_signal, height=peak_height)
+        if len(peaks) == 0:
+            continue
+        
+        first_peak = peaks[0]
+        AB_peak_pixels.append(first_peak)
+        AB_peak_heights.append(np.abs(signal[first_peak]))
+        AB_peak_heights_raw.append(signal[first_peak])
+        valid_times.append(idx * time_step)
+
+    # Stop if NO peaks were found in ANY column
+    if len(AB_peak_pixels) == 0:
+        raise ValueError(f"No peaks found with minimum peak height {peak_height} under peak mode '{peak_mode}'.")
+
+    times = np.array(valid_times)
+    AB_peak_heights = np.array(AB_peak_heights)
+    AB_peak_heights_raw = np.array(AB_peak_heights_raw)
+
+    # Normalize peak heights
+    AB_peak_heights_norm = AB_peak_heights / np.max(AB_peak_heights)
+
+    # 3. Intensity calibration (Polynomial Fit)
+    coeffs = np.polyfit(AB_peak_pixels, AB_peak_heights_norm, order)
+    calibration_poly = np.poly1d(coeffs)
+    pixels = np.arange(0, len(AB[0]), 1)
+    intensity_calibration = calibration_poly(pixels)
+
+    # 4. Time calibration (Linear Fit)
+    line_func = lambda x, a, b: a * x + b
+    pars, _ = curve_fit(line_func, times, np.array(AB_peak_pixels))
+    
+    time_pixel_cal = (1/pars[0] + 1/pars[0]) / 2
+    calibrated_time = np.linspace(0, len(AB) * time_pixel_cal, len(AB))
+    normalized_intensity = intensity_calibration / np.max(intensity_calibration)
+
+    return {
+        'AB_peak_pixels': AB_peak_pixels,
+        'AB_peak_heights': AB_peak_heights_norm,
+        'AB_peak_heights_raw': AB_peak_heights,
+        'pixels': pixels,
+        'intensity_calibration': intensity_calibration,
+        'intensity_calibration_raw': intensity_calibration * np.max(AB_peak_heights),
+        'times': times,
+        'pars': pars,
+        'time_pixel_cal': float(time_pixel_cal),
+        'calibrated_time': calibrated_time,
+        'normalized_intensity': normalized_intensity
+    }
+
 
 
 
@@ -736,6 +897,9 @@ class THzExp:
         
         # Load all four dataframes
         self.NL, self.AB, self.A, self.B = self._get_all_channels()
+        
+        # Store default uncalibrated tau_step
+        self.tau_step = getattr(self, 'base_tau_step', 0.0)
 
         # Definying t0 and tau0 by looking at maximum AB signal, within a given time interval from the middle pixel
         AB_data = self.AB.drop(columns='time').values
@@ -775,10 +939,12 @@ class THzExp:
         # Robust column renaming based on actual data shape
         num_tau_cols = df.shape[1] - 1
         step = np.abs(self.metadata['step'])
-        tau_values = [round(i * step, 2) for i in range(num_tau_cols)]
+        self.base_tau_step = step
+        tau_values = [round(i * step, 3) for i in range(num_tau_cols)]
         df.columns = ['time'] + tau_values
 
         return df
+
 
 
 
@@ -799,7 +965,45 @@ class THzExp:
         """Considers the maximum AB position, and shifts t and tau so that is zeroed"""
         # Getting new arrays
         ts = self.AB['time'].values - self.AB['time'].values[self.t0_index]
-        taus = self.AB.columns[1:].astype(float) - self.AB.columns[1:].astype(float)[self.tau0_index]
+        
+        step = getattr(self, 'base_tau_step', 0.0)
+        num_tau_cols = self.AB.shape[1] - 1
+        precise_taus = np.arange(num_tau_cols) * step
+        precise_taus = precise_taus - precise_taus[self.tau0_index]
+
+        scale_factor = 1.0
+        if self.calibration_file is not None:
+            try:
+                # Find mask for shifted time delay: 0 < tau < 5
+                mask_range = (precise_taus > 0.0) & (precise_taus < 5.0)
+                
+                # Filter for negative shifted time (time < 0)
+                mask_time = ts < 0.0
+                
+                data_A = self.A.drop(columns='time').values
+                ts_neg = ts[mask_time]
+                
+                peak_times = []
+                valid_taus = []
+                
+                for col_idx in np.where(mask_range)[0]:
+                    col_data = data_A[:, col_idx]
+                    if len(ts_neg) > 0:
+                        col_data_neg = col_data[mask_time]
+                        peak_idx = np.argmax(np.abs(col_data_neg))
+                        peak_times.append(ts_neg[peak_idx])
+                        valid_taus.append(precise_taus[col_idx])
+                
+                if len(valid_taus) > 1:
+                    slope, intercept = np.polyfit(valid_taus, peak_times, 1)
+                    scale_factor = np.abs(slope)
+                    precise_taus = precise_taus * scale_factor
+                    # print(f'Time-delay scale factor: {scale_factor:.3f}')
+            except Exception as e:
+                # Fallback to uncalibrated shifted taus if fitting fails
+                pass
+
+        self.tau_step = step * scale_factor
 
         # Relabel datasets
         self.NL['time'] = ts
@@ -807,10 +1011,10 @@ class THzExp:
         self.A['time'] = ts
         self.B['time'] = ts
         
-        self.NL.columns = ['time'] + list(np.round(taus, 2))
-        self.AB.columns = ['time'] + list(np.round(taus, 2))
-        self.A.columns = ['time'] + list(np.round(taus, 2))
-        self.B.columns = ['time'] + list(np.round(taus, 2))
+        self.NL.columns = ['time'] + list(np.round(precise_taus, 3))
+        self.AB.columns = ['time'] + list(np.round(precise_taus, 3))
+        self.A.columns = ['time'] + list(np.round(precise_taus, 3))
+        self.B.columns = ['time'] + list(np.round(precise_taus, 3))
 
     def do_fft_all_ch(self, window=('tukey', 0.3), t_min=-np.inf, t_max=np.inf, Nt=None, complexFFT=False):
         
@@ -908,9 +1112,12 @@ class THzExp:
     # -----------------------------
     # Plotting methods
     # -----------------------------
-    def plot_2x2_grid(self, suptitle='', min_t=None, max_t=None, vmax=None):
+    def plot_2x2_grid(self, suptitle='', min_t=None, max_t=None, vmax=None, NL_dataset=None):
         """Plot AB, NL, A, B dataframes in a 2x2 grid."""
-        dfs = [self.AB, self.NL, self.A, self.B]
+        if NL_dataset is not None:
+            dfs = [self.AB, NL_dataset, self.A, self.B]
+        else:
+            dfs = [self.AB, self.NL, self.A, self.B]
         titles = ['AB', 'Nonlinear', 'A', 'B']
 
         fig, axes = plt.subplots(2, 2, figsize=(12, 10))
@@ -1093,7 +1300,7 @@ class THzExp:
 
             return tau_slider, ax
 
-    def detect_flips(self, threshold_corr=0.5, amp_tolerance=0.5, N=50, A_amp_tol_factor=5):
+    def detect_flips(self, threshold_corr=0.5, amp_tolerance=0.5, N=50, A_amp_tol_factor=5, check_sign_flip=False):
             """
             Detects unusual noise or 'flips' in the A and B channels of the dataset 
             using a hybrid approach: Pearson correlation (shape) and Peak-to-Peak (amplitude).
@@ -1169,20 +1376,53 @@ class THzExp:
             window_ref_B = ref_B[start_B:end_B]
             
             pearson_B = calc_pearson(window_data_B, window_ref_B)
-            amp_ratio_B = np.ptp(window_data_B, axis=0) / np.ptp(window_ref_B)
+            amp_ratio_B = np.abs(data_B[peak_idx_B, :]) / np.abs(ref_B[peak_idx_B])
             
             mask_B_corr = pearson_B < threshold_corr
             mask_B_amp = np.abs(1.0 - amp_ratio_B) > amp_tolerance
-            mask_B = mask_B_corr | mask_B_amp
+            # Find the sign of the local peak within a small window around peak_idx_B to be robust to timing jitter
+            w = 5
+            ref_val_B = ref_B[peak_idx_B]
+            trace_vals_B = np.zeros(data_B.shape[1])
+            for j in range(data_B.shape[1]):
+                start_win = max(0, peak_idx_B - w)
+                end_win = min(data_B.shape[0], peak_idx_B + w + 1)
+                sub_trace = data_B[start_win:end_win, j]
+                local_peak_idx_rel = np.argmax(np.abs(sub_trace))
+                trace_vals_B[j] = sub_trace[local_peak_idx_rel]
+                
+            mask_B_sign = (ref_val_B * trace_vals_B) < 0
+            if check_sign_flip:
+                mask_B = mask_B_corr | mask_B_amp | mask_B_sign
+            else:
+                mask_B = mask_B_corr | mask_B_amp
             
             # ---------------------------------------------------------
             # 2. Check Channel A (Moves in time)
             # ---------------------------------------------------------
             data_A = self.A.drop(columns='time').values
-            shifted_A = np.zeros_like(data_A)
             
+            # Dynamically fit the slope of A-pulse peak arrival times versus tau to ensure perfect alignment
+            # regardless of optical delay geometry or calibration scaling factor. Safe for single tau scans.
+            # Only fit slope using taus where the main peak is clearly visible (tau <= abs(ts.min()))
+            tau_limit = abs(ts.min())
+            valid_tau_mask = taus <= tau_limit
+            
+            if np.sum(valid_tau_mask) > 1 and np.ptp(taus[valid_tau_mask]) > 0:
+                peak_indices_A = np.array([np.argmax(np.abs(data_A[:, j])) for j in np.where(valid_tau_mask)[0]])
+                peak_times_A = peak_indices_A * t_step
+                slope, intercept = np.polyfit(taus[valid_tau_mask], peak_times_A, 1)
+            elif len(taus) > 1 and np.ptp(taus) > 0:
+                peak_indices_A = np.array([np.argmax(np.abs(data_A[:, j])) for j in range(len(taus))])
+                peak_times_A = peak_indices_A * t_step
+                slope, intercept = np.polyfit(taus, peak_times_A, 1)
+            else:
+                slope, intercept = 0.0, np.argmax(np.abs(data_A[:, 0])) * t_step
+            
+            shifted_A = np.zeros_like(data_A)
             for j, tau in enumerate(taus):
-                shift_indices = int(round(tau / t_step))
+                # Shift backward by the expected linear displacement
+                shift_indices = int(round(-slope * tau / t_step))
                 column_data = data_A[:, j]
                 
                 if shift_indices > 0:
@@ -1194,20 +1434,63 @@ class THzExp:
                 else:
                     shifted_A[:, j] = column_data
                     
-            ref_A = np.median(shifted_A, axis=1)
+            mask_A_final = np.zeros(len(taus), dtype=bool)
+
+            def detect_flips_subset(tau_mask, time_mask=None):
+                if not np.any(tau_mask):
+                    return
+                
+                sub_shifted_A = shifted_A[:, tau_mask]
+                ref_A = np.median(sub_shifted_A, axis=1)
+                
+                if time_mask is not None:
+                    # Find peak only within the time_mask
+                    search_ref = ref_A.copy()
+                    search_ref[~time_mask] = 0
+                    peak_idx_A = np.argmax(np.abs(search_ref))
+                else:
+                    peak_idx_A = np.argmax(np.abs(ref_A))
+                    
+                start_A, end_A = get_window_bounds(ref_A, peak_idx_A, N)
+                
+                window_data_A = sub_shifted_A[start_A:end_A, :]
+                window_ref_A = ref_A[start_A:end_A]
+                
+                pearson_A = calc_pearson(window_data_A, window_ref_A)
+                amp_ratio_A = np.abs(sub_shifted_A[peak_idx_A, :]) / np.abs(ref_A[peak_idx_A])
+                
+                mask_A_corr = pearson_A < threshold_corr
+                mask_A_amp = np.abs(1.0 - amp_ratio_A) > (amp_tolerance * A_amp_tol_factor)
+                
+                w = 5
+                ref_val_A = ref_A[peak_idx_A]
+                trace_vals_A = np.zeros(sub_shifted_A.shape[1])
+                for j in range(sub_shifted_A.shape[1]):
+                    start_win = max(0, peak_idx_A - w)
+                    end_win = min(sub_shifted_A.shape[0], peak_idx_A + w + 1)
+                    sub_trace = sub_shifted_A[start_win:end_win, j]
+                    local_peak_idx_rel = np.argmax(np.abs(sub_trace))
+                    trace_vals_A[j] = sub_trace[local_peak_idx_rel]
+                    
+                mask_A_sign = (ref_val_A * trace_vals_A) < 0
+                
+                if check_sign_flip:
+                    mask_A_subset = mask_A_corr | mask_A_amp | mask_A_sign
+                else:
+                    mask_A_subset = mask_A_corr | mask_A_amp
+                    
+                mask_A_final[tau_mask] = mask_A_subset
+
+            # Group 1: Main peak is inside the window
+            tau_mask_main = taus <= tau_limit
+            detect_flips_subset(tau_mask_main, time_mask=None)
             
-            peak_idx_A = np.argmax(np.abs(ref_A))
-            start_A, end_A = get_window_bounds(ref_A, peak_idx_A, N)
+            # Group 2: Main peak is outside the window, look for the second peak (t > 1 ps)
+            tau_mask_second = taus > tau_limit
+            time_mask_second = ts > 1.0
+            detect_flips_subset(tau_mask_second, time_mask=time_mask_second)
             
-            window_data_A = shifted_A[start_A:end_A, :]
-            window_ref_A = ref_A[start_A:end_A]
-            
-            pearson_A = calc_pearson(window_data_A, window_ref_A)
-            amp_ratio_A = np.ptp(window_data_A, axis=0) / np.ptp(window_ref_A)
-            
-            mask_A_corr = pearson_A < threshold_corr
-            mask_A_amp = np.abs(1.0 - amp_ratio_A) > amp_tolerance * A_amp_tol_factor
-            mask_A = mask_A_corr | mask_A_amp
+            mask_A = mask_A_final
             
             # ---------------------------------------------------------
             # 3. Combine, classify, and print
@@ -1216,31 +1499,25 @@ class THzExp:
             flip_types = []
             
             # Helper to format the reason for failure
-            def get_reason(mask_corr, mask_amp, corr_val, amp_val):
+            def get_reason(mask_corr, mask_amp, mask_sign, corr_val, amp_val):
                 reasons = []
                 if mask_corr: reasons.append(f"Shape (Corr={corr_val:.3f})")
                 if mask_amp: reasons.append(f"Amplitude (Ratio={amp_val:.3f})")
+                if mask_sign: reasons.append("Sign Flipped")
                 return " & ".join(reasons)
 
             for i, tau in enumerate(taus):
                 if mask_A[i] and mask_B[i]:
                     flip_indices.append(i)
                     flip_types.append('both')
-                    reason_A = get_reason(mask_A_corr[i], mask_A_amp[i], pearson_A[i], amp_ratio_A[i])
-                    reason_B = get_reason(mask_B_corr[i], mask_B_amp[i], pearson_B[i], amp_ratio_B[i])
-                    print(f"Noise in BOTH at tau = {tau} ps. [A failed: {reason_A}] | [B failed: {reason_B}]")
                     
                 elif mask_A[i]:
                     flip_indices.append(i)
                     flip_types.append('A')
-                    reason_A = get_reason(mask_A_corr[i], mask_A_amp[i], pearson_A[i], amp_ratio_A[i])
-                    print(f"Noise in A at tau = {tau} ps. [Failed: {reason_A}]")
                     
                 elif mask_B[i]:
                     flip_indices.append(i)
                     flip_types.append('B')
-                    reason_B = get_reason(mask_B_corr[i], mask_B_amp[i], pearson_B[i], amp_ratio_B[i])
-                    print(f"Noise in B at tau = {tau} ps. [Failed: {reason_B}]")
                     
             return flip_indices, flip_types
 
@@ -1281,6 +1558,15 @@ class THzExp:
             t_step = ts[1] - ts[0]
             tau_current = taus[tau_index]
             
+            # Dynamically fit the slope of A-pulse peak arrival times versus tau to ensure perfect alignment. Safe for single tau scans.
+            data_A = A.drop(columns='time').values
+            peak_indices_A = np.array([np.argmax(np.abs(data_A[:, j])) for j in range(len(taus))])
+            peak_times_A = peak_indices_A * t_step
+            if len(taus) > 1 and np.ptp(taus) > 0:
+                slope, intercept = np.polyfit(taus, peak_times_A, 1)
+            else:
+                slope, intercept = 0.0, peak_times_A[0]
+
             # ---------------------------------------------------------
             # Method 1: Average the noise
             # ---------------------------------------------------------
@@ -1291,7 +1577,7 @@ class THzExp:
                 
                 # Helper: Shift a lab-frame trace to the stationary frame
                 def get_stationary(trace, tau):
-                    shift_idx = int(round(tau / t_step))
+                    shift_idx = int(round(-slope * tau / t_step))
                     shifted = np.roll(trace, shift_idx)
                     if shift_idx > 0:
                         shifted[:shift_idx] = 0
@@ -1301,7 +1587,7 @@ class THzExp:
 
                 # Helper: Shift a stationary trace back to the lab frame
                 def get_lab_frame(trace, tau):
-                    shift_idx = int(round(-tau / t_step))
+                    shift_idx = int(round(slope * tau / t_step))
                     shifted = np.roll(trace, shift_idx)
                     if shift_idx > 0:
                         shifted[:shift_idx] = 0
@@ -1492,4 +1778,210 @@ class THzExp:
                 NL1, AB1, A1, B1 = self.correct_flip(tau_index, flip_type, how=1)
                 self.NL, self.AB, self.A, self.B = NL1, AB1, A1, B1
                 return 1
+
+    def apply_pipeline(self, 
+                       leak_method='Fit', 
+                       leak_tau_min=0.0, 
+                       leak_tau_max=5.0, 
+                       leak_t_min=-7.0, 
+                       leak_t_max=-1.0, 
+                       win_w_type='tukey', 
+                       win_tukey_alpha=0.5, 
+                       win_min_time=-9.0, 
+                       win_max_time=10.0, 
+                       win_flat_tau_start=-0.5, 
+                       win_flat_tau_end=1.5, 
+                       win_min_tau=-1.5, 
+                       win_max_tau=2.5, 
+                       win_sub_baseline=False, 
+                       win_t_base_min=-2.0, 
+                       win_t_base_max=-1.0, 
+                       fft2d_Nt=1024, 
+                       fft2d_Ntau=512):
+        """
+        Runs the full 2D coherent THz spectroscopy data-processing pipeline.
+        This updates:
+        - self.no_bg: leakage-subtracted nonlinear signal
+        - self.windowed: windowed nonlinear signal
+        - self.ft_data: 2D FFT plane
+        - self.freq_t, self.freq_tau: 2D FFT frequency axes
+        - self.ft_1d_df: 1D time-frequency data frame
+        - self.fft_A_avg, self.fft_B_avg: average linear reference spectrums
+        """
+        # 1. Leak subtraction/fitting
+        if leak_method == 'Average':
+            self.no_bg = subtract_leak_NL(self.NL, leak_tau_min, leak_tau_max, leak_t_min, leak_t_max, tau_step=self.tau_step)
+        elif leak_method == 'Fit':
+            self.no_bg, _ = fit_leak_NL(self.NL, self.A, leak_tau_min, leak_tau_max, leak_t_min, leak_t_max, tau_step=self.tau_step)
+        else:
+            self.no_bg = self.NL.copy()
+
+        # 2. Time-domain windowing
+        t_window_param = (win_w_type, win_tukey_alpha) if win_w_type == 'tukey' else win_w_type
+        self.windowed = window_2d(self.no_bg, t_window=t_window_param, 
+                                  min_time=win_min_time, max_time=win_max_time,
+                                  flat_tau_start=win_flat_tau_start, flat_tau_end=win_flat_tau_end,
+                                  min_tau=win_min_tau, max_tau=win_max_tau,
+                                  subtract_baseline=win_sub_baseline, 
+                                  t_base_min=win_t_base_min, t_base_max=win_t_base_max)
+
+        # 3. 2D FFT
+        self.do_2dfft(data=self.windowed, window=None, Nt=fft2d_Nt, Ntau=fft2d_Ntau)
+
+        # 4. 1D FFT over all taus (time-frequency map)
+        pad_p2 = int(max(1, np.log2(fft2d_Nt)))
+        self.ft_1d_df, _ = do_fft_all_taus(self.windowed, window=None, min_time=-np.inf, max_time=np.inf, pad_power2=pad_p2)
+
+        # 5. Average linear reference spectra (with windowing)
+        fft_B_win_df, _ = do_fft_all_taus(
+            self.B, window=t_window_param, 
+            min_time=win_min_time, 
+            max_time=win_max_time, 
+            pad_power2=pad_p2
+        )
+        self.fft_B_avg = fft_B_win_df.drop(columns='freq').values.mean(axis=1)
+
+        fft_A_win_df, _ = do_fft_all_taus(
+            self.A, window=t_window_param, 
+            min_time=win_min_time, 
+            max_time=win_max_time, 
+            pad_power2=pad_p2
+        )
+        self.fft_A_avg = fft_A_win_df.drop(columns='freq').values.mean(axis=1)
+
+    def get_mapped_1d_fft(self, fft_1d_avg):
+        """Maps 1D pulse FFT onto the 2D full probe frequency axis (freq_t)."""
+        if not hasattr(self, 'ft_1d_df') or self.ft_1d_df is None:
+            raise ValueError("No 1D FFT data found. Run apply_pipeline() first.")
+        freq_1d = self.ft_1d_df['freq'].values
+        interp_r = np.interp(np.abs(self.freq_t), freq_1d, np.real(fft_1d_avg))
+        interp_i = np.interp(np.abs(self.freq_t), freq_1d, np.imag(fft_1d_avg))
+        sign_f = np.sign(self.freq_t)
+        sign_f[sign_f == 0] = 1 
+        return interp_r + 1j * (interp_i * sign_f)
+
+    def get_normalized_2d_data(self, norm_method='None'):
+        """Returns normalized complex 2D FFT data."""
+        if self.ft_data is None:
+            raise ValueError("No 2D FFT data found. Run apply_pipeline() or do_2dfft() first.")
+            
+        z_comp = self.ft_data.copy()
+        norm_ch = 'A' if 'A-pulse' in norm_method else 'B' if 'B-pulse' in norm_method else None
+        
+        if norm_ch and 'FFT' in norm_method:
+            avg_fft = getattr(self, f'fft_{norm_ch}_avg', None)
+            if avg_fft is not None:
+                mapped = self.get_mapped_1d_fft(avg_fft)
+                conj = np.conj(mapped)[np.newaxis, :]
+                mag_sq = (np.abs(mapped)**2)[np.newaxis, :]
+                z_comp = 2 * (z_comp * conj) / mag_sq
+        elif norm_ch and 'Power' in norm_method:
+            avg_fft = getattr(self, f'fft_{norm_ch}_avg', None)
+            if avg_fft is not None:
+                scalar_norm = np.sum(np.abs(avg_fft))
+                z_comp = z_comp / scalar_norm
+                
+        return z_comp
+
+    def get_2d_plot_data(self, value_to_plot='Amplitude', log_scale=False, norm_method='None'):
+        """Gets the 2D Z matrix for plotting."""
+        z_comp = self.get_normalized_2d_data(norm_method)
+        
+        if value_to_plot == 'Amplitude': z_2d = np.abs(z_comp)
+        elif value_to_plot == 'Real': z_2d = np.real(z_comp)
+        elif value_to_plot == 'Imaginary': z_2d = np.imag(z_comp)
+        elif value_to_plot == 'Phase': z_2d = np.angle(z_comp)
+        else: raise ValueError(f"Unknown value_to_plot: {value_to_plot}")
+        
+        if log_scale and value_to_plot != 'Phase':
+            z_2d = np.log10(np.where(np.abs(z_2d) > 0, np.abs(z_2d), 1e-10))
+        return z_2d
+
+    def get_tf_plot_data(self, value_to_plot='Amplitude', log_scale=False, norm_method='None'):
+        """Gets the time-frequency Z matrix for plotting."""
+        if not hasattr(self, 'ft_1d_df') or self.ft_1d_df is None:
+            raise ValueError("No 1D FFT data found. Run apply_pipeline() first.")
+            
+        z_comp = self.ft_1d_df.drop(columns='freq').values.T
+        norm_ch = 'A' if 'A-pulse' in norm_method else 'B' if 'B-pulse' in norm_method else None
+        
+        if norm_ch and 'FFT' in norm_method:
+            avg_fft = getattr(self, f'fft_{norm_ch}_avg', None)
+            if avg_fft is not None:
+                B_conj = np.conj(avg_fft)[np.newaxis, :]
+                B_mag_sq = (np.abs(avg_fft)**2)[np.newaxis, :]
+                z_comp = 2 * (z_comp * B_conj) / B_mag_sq
+        elif norm_ch and 'Power' in norm_method:
+            avg_fft = getattr(self, f'fft_{norm_ch}_avg', None)
+            if avg_fft is not None:
+                scalar_norm = np.sum(np.abs(avg_fft))
+                z_comp = z_comp / scalar_norm
+                
+        if value_to_plot == 'Amplitude': z_tf = np.abs(z_comp)
+        elif value_to_plot == 'Real': z_tf = np.real(z_comp)
+        elif value_to_plot == 'Imaginary': z_tf = np.imag(z_comp)
+        elif value_to_plot == 'Phase': z_tf = np.angle(z_comp)
+        else: raise ValueError(f"Unknown value_to_plot: {value_to_plot}")
+        
+        if log_scale and value_to_plot != 'Phase':
+            z_tf = np.log10(np.where(np.abs(z_tf) > 0, np.abs(z_tf), 1e-10))
+        return z_tf
+
+    def get_cross_section(self, line_def, x_axis_type, y_axis_type, norm_method='None'):
+        """Extracts a slice along a line def: {'m', 'b', 'is_vertical', 'x_val'}."""
+        z_comp = self.get_normalized_2d_data(norm_method)
+        
+        interp_r = RegularGridInterpolator((self.freq_tau, self.freq_t), np.real(z_comp), bounds_error=False, fill_value=np.nan)
+        interp_i = RegularGridInterpolator((self.freq_tau, self.freq_t), np.imag(z_comp), bounds_error=False, fill_value=np.nan)
+        
+        t_min, t_max = self.freq_t.min(), self.freq_t.max()
+        tau_min, tau_max = self.freq_tau.min(), self.freq_tau.max()
+        
+        is_vert = line_def['is_vertical']
+        if is_vert and x_axis_type == "Probe Frequency (ν_t)": return None, None, None
+            
+        if is_vert:
+            vtau_arr = np.linspace(tau_min, tau_max, 500)
+            vt_arr = np.full_like(vtau_arr, line_def['x_val'])
+        else:
+            vt_full = np.linspace(t_min, t_max, 500)
+            vtau_full = line_def['m'] * vt_full + line_def['b']
+            mask = (vtau_full >= tau_min) & (vtau_full <= tau_max)
+            if not np.any(mask): return None, None, None
+            vt_arr = vt_full[mask]
+            vtau_arr = vtau_full[mask]
+        
+        pts = np.column_stack((vtau_arr, vt_arr))
+        z_r = interp_r(pts)
+        z_i = interp_i(pts)
+        z_comp_cs = z_r + 1j * z_i
+        
+        if y_axis_type == 'Amplitude': y_vals = np.abs(z_comp_cs)
+        elif y_axis_type == 'Real': y_vals = np.real(z_comp_cs)
+        elif y_axis_type == 'Imaginary': y_vals = np.imag(z_comp_cs)
+        elif y_axis_type == 'Phase': y_vals = np.angle(z_comp_cs)
+        else: raise ValueError(f"Unknown y_axis_type: {y_axis_type}")
+        
+        if x_axis_type == "Probe Frequency (ν_t)":
+            return vt_arr, y_vals, "Probe Frequency ν_t (THz)"
+        return vtau_arr, y_vals, "Excitation Frequency ν_τ (THz)"
+
+    def get_2d_projections(self, value_to_plot='Amplitude', norm_method='None'):
+        """Calculates positive-frequency projections (integrals) onto ν_t and ν_τ."""
+        z_comp = self.get_normalized_2d_data(norm_method)
+        
+        if value_to_plot == 'Amplitude': z_2d = np.abs(z_comp)
+        elif value_to_plot == 'Real': z_2d = np.real(z_comp)
+        elif value_to_plot == 'Imaginary': z_2d = np.imag(z_comp)
+        elif value_to_plot == 'Phase': z_2d = np.angle(z_comp)
+        else: raise ValueError(f"Unknown value_to_plot: {value_to_plot}")
+        
+        pos_t_mask = self.freq_t >= 0
+        freq_t_pos = self.freq_t[pos_t_mask]
+        z_2d_pos = z_2d[:, pos_t_mask]
+        
+        proj_probe = np.sum(z_2d_pos, axis=0) 
+        proj_exc = np.sum(z_2d_pos, axis=1)   
+        
+        return freq_t_pos, proj_probe, proj_exc
 

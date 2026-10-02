@@ -32,13 +32,11 @@ st.set_page_config(page_title="2D THz Analysis", layout="wide")
 st.title("2D THz Spectroscopy Analysis (Interactive)")
 
 # --- INITIALIZE PARAMETER STATES ---
-KEYS_TO_SAVE =[
+ANALYSIS_KEYS = [
     'apply_calibration',
-    't1_min_t', 't1_max_t', 't1_vmax',
-    'tab2_nl_multiplier',
     'fft_window_type', 'fft_min_time', 'fft_max_time', 'fft_pad_p2',
-    'leak_tau_min', 'leak_tau_max', 'leak_t_min', 'leak_t_max', 'leak_method',
-    't5_x_max', 't5_y_max',
+    'apply_leak_A', 'leak_tau_min', 'leak_tau_max', 'leak_t_min', 'leak_t_max', 'leak_method',
+    'apply_leak_B', 'leak_tau_min_B', 'leak_tau_max_B', 'leak_t_min_B', 'leak_t_max_B', 'leak_method_B', 'leak_sub_order',
     'win_w_type', 'win_tukey_alpha', 'win_min_time', 'win_max_time',
     'win_flat_tau_start', 'win_flat_tau_end', 'win_min_tau', 'win_max_tau',
     'win_sub_baseline', 'win_t_base_min', 'win_t_base_max',
@@ -46,6 +44,21 @@ KEYS_TO_SAVE =[
     'gauss_center_t', 'gauss_center_tau', 'gauss_fwhm_t', 'gauss_fwhm_tau',
     't7_fft_win', 't7_fft_min_t', 't7_fft_max_t', 't7_fft_pad'
 ]
+
+PLOTTING_KEYS = [
+    't1_min_t', 't1_max_t', 't1_vmax',
+    'tab2_nl_multiplier',
+    't5_x_max', 't5_y_max', 't5_vmin', 't5_vmax', 't5_autoscale'
+]
+
+KEYS_TO_SAVE = ANALYSIS_KEYS + PLOTTING_KEYS
+
+def get_formatted_config_dict(state):
+    config_data = {k: state[k] for k in ANALYSIS_KEYS if k in state}
+    plotting_data = {k: state[k] for k in PLOTTING_KEYS if k in state}
+    if plotting_data:
+        config_data['plotting'] = plotting_data
+    return config_data
 
 static_defaults = {
     'apply_calibration': True,
@@ -57,13 +70,24 @@ static_defaults = {
     'fft_min_time': -6.0,
     'fft_max_time': 6.0,
     'fft_pad_p2': 1,
+    'apply_leak_A': True,
     'leak_tau_min': 0.0,
     'leak_tau_max': 5.0,
     'leak_t_min': -7.0,
     'leak_t_max': -1.0,
     'leak_method': 'Fit',
+    'apply_leak_B': False,
+    'leak_tau_min_B': 0.0,
+    'leak_tau_max_B': 1.0,
+    'leak_t_min_B': -1.0,
+    'leak_t_max_B': 2.0,
+    'leak_method_B': 'Average',
+    'leak_sub_order': 'Channel A first',
     't5_x_max': 3.0,
     't5_y_max': 2.0,
+    't5_vmin': 0.0,
+    't5_vmax': 1.0,
+    't5_autoscale': True,
     'win_w_type': 'tukey',
     'win_tukey_alpha': 0.5,
     'win_min_time': -9.0,
@@ -279,8 +303,8 @@ def plotly_transmission(freq, T_A, T_B, uirevision, max_freq, delta_t_A, delta_t
     fig = make_subplots(rows=1, cols=2, subplot_titles=[amp_title, phase_title])
     
     # --- PLOT 1: Amplitude (T[0]) ---
-    fig.add_trace(go.Scatter(x=freq, y=T_B[1], name='B Amplitude', line=dict(color='blue', dash='solid')), row=1, col=1)
-    fig.add_trace(go.Scatter(x=freq, y=T_A[1], name='A Amplitude', line=dict(color='red', dash='solid')), row=1, col=1)
+    fig.add_trace(go.Scatter(x=T_B[0], y=T_B[1], name='B Amplitude', line=dict(color='blue', dash='solid')), row=1, col=1)
+    fig.add_trace(go.Scatter(x=T_A[0], y=T_A[1], name='A Amplitude', line=dict(color='red', dash='solid')), row=1, col=1)
 
     fig.update_xaxes(title_text="Frequency (THz)", row=1, col=1)
     fig.update_yaxes(title_text=amp_title, row=1, col=1)
@@ -290,11 +314,11 @@ def plotly_transmission(freq, T_A, T_B, uirevision, max_freq, delta_t_A, delta_t
         offsetA = 2 * np.pi * delta_t_A * T_A[0]
         offsetB = 2 * np.pi * delta_t_B * T_B[0]
     else:
-        offsetA = np.zeros(len(freq))
-        offsetB = np.zeros(len(freq))
+        offsetA = np.zeros(len(T_A[0]))
+        offsetB = np.zeros(len(T_B[0]))
 
-    fig.add_trace(go.Scatter(x=freq, y=T_B[2]-offsetB, name='B Phase', line=dict(color='blue', dash='dash')), row=1, col=2)
-    fig.add_trace(go.Scatter(x=freq, y=T_A[2]-offsetA, name='A Phase', line=dict(color='red', dash='dash')), row=1, col=2)
+    fig.add_trace(go.Scatter(x=T_B[0], y=T_B[2]-offsetB, name='B Phase', line=dict(color='blue', dash='dash')), row=1, col=2)
+    fig.add_trace(go.Scatter(x=T_A[0], y=T_A[2]-offsetA, name='A Phase', line=dict(color='red', dash='dash')), row=1, col=2)
 
     fig.update_xaxes(title_text="Frequency (THz)", row=1, col=2)
     fig.update_yaxes(title_text=phase_title, row=1, col=2)
@@ -327,8 +351,8 @@ def plotly_optical_constants(freq, T_A, T_B, uirevision, max_freq):
         n = (1 - R_amp**2) / denom
         alpha = (4 * np.pi * T[0] / c) * (2 * R_amp * np.sin(phi) / denom)
         
-        fig.add_trace(go.Scatter(x=freq, y=n, name=f'{name}', line=dict(color=color, dash='solid')), row=1, col=1)
-        fig.add_trace(go.Scatter(x=freq, y=alpha, name='', line=dict(color=color, dash='solid')), row=1, col=2)
+        fig.add_trace(go.Scatter(x=T[0], y=n, name=f'{name}', line=dict(color=color, dash='solid')), row=1, col=1)
+        fig.add_trace(go.Scatter(x=T[0], y=alpha, name='', line=dict(color=color, dash='solid')), row=1, col=2)
 
     fig.update_xaxes(title_text="Frequency (THz)", row=1, col=1)
     fig.update_xaxes(title_text="Frequency (THz)", row=1, col=2)
@@ -537,8 +561,8 @@ def get_interactions(chi_id, nuA, nuB, label_prefix, color):
 # --- LAYOUT: TABS ---
 tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
     "1. Import & 2x2 Grid", 
-    "2. Individual FFTs (TDS)", 
-    "3. Subtract Leak NL", 
+    "2. Subtract Leak NL", 
+    "3. Individual FFTs (TDS)", 
     "4. Windowing", 
     "5. 2D FFT",
     "6. Cross Sections",
@@ -596,6 +620,7 @@ with tab1:
                     else:
                         st.info("Proceeding without calibration (disabled by user).")
                     scan = THzExp(st.session_state.base_name, calibration_file=None, verbose=False)
+                scan.no_bg = scan.NL.copy()
                 st.session_state.scan = scan
 
                 # Set dynamic defaults for Tab 3 (Leak Subtraction)
@@ -605,6 +630,12 @@ with tab1:
                 st.session_state['leak_tau_max'] = float(taus_scan.max())
                 st.session_state['leak_t_min'] = float(ts_scan.min() + 2.0)
                 st.session_state['leak_t_max'] = -1.0
+                
+                st.session_state['leak_tau_min_B'] = float(taus_scan.min())
+                st.session_state['leak_tau_max_B'] = float(taus_scan.min() + 1.0)
+                st.session_state['leak_t_min_B'] = -1.0
+                st.session_state['leak_t_max_B'] = 2.0
+                st.session_state['leak_method_B'] = 'Average'
 
                 with st.expander("📄 Data File Header (Metadata)", expanded=True):
                     st.json(scan.metadata)
@@ -614,7 +645,11 @@ with tab1:
                         with open(config_path, 'r') as f:
                             cfg = json.load(f)
                         for k, v in cfg.items():
-                            st.session_state[k] = v
+                            if k in ['plotting', 'active', 'active_plotting', 'plotting_settings'] and isinstance(v, dict):
+                                for pk, pv in v.items():
+                                    st.session_state[pk] = pv
+                            else:
+                                st.session_state[k] = v
                         st.success("Loaded saved parameters from `analysis_config.json`.")
                     except Exception as e:
                         st.warning(f"Error loading config: {e}")
@@ -654,10 +689,175 @@ with tab1:
         st.plotly_chart(st.session_state.t1_fig, width="stretch")
 
 # ==========================================
-# TAB 2: Individual FFTs & TDS
+# TAB 2: Subtract Leak NL
 # ==========================================
 with tab2:
-    st.header("2. Individual FFTs & THz-TDS")
+    st.header("2. Subtract Leaked Channel")
+    if st.session_state.scan is None:
+        st.info("Please load data in Tab 1 first.")
+    else:
+        # Create sub-tabs for A and B
+        sub_tab_A, sub_tab_B = st.tabs(["Channel A (Moving)", "Channel B (Still)"])
+        
+        with sub_tab_A:
+            st.session_state['apply_leak_A'] = st.checkbox("Perform Subtraction of A", value=st.session_state.get('apply_leak_A', True))
+            c1, c2, c3, c4, c5 = st.columns(5)
+            st.session_state['leak_tau_min'] = c1.number_input("tau_min (A)", value=float(st.session_state['leak_tau_min']), step=0.1)
+            st.session_state['leak_tau_max'] = c2.number_input("tau_max (A)", value=float(st.session_state['leak_tau_max']), step=0.1)
+            st.session_state['leak_t_min'] = c3.number_input("t_min (A)", value=float(st.session_state['leak_t_min']), step=0.1)
+            st.session_state['leak_t_max'] = c4.number_input("t_max (A)", value=float(st.session_state['leak_t_max']), step=0.1)
+            
+            leak_methods = ["Fit", "Average"]
+            curr_meth_idx = leak_methods.index(st.session_state['leak_method']) if st.session_state['leak_method'] in leak_methods else 0
+            st.session_state['leak_method'] = c5.selectbox("Method (A)", options=leak_methods, index=curr_meth_idx)
+            
+        with sub_tab_B:
+            st.session_state['apply_leak_B'] = st.checkbox("Perform Subtraction of B", value=st.session_state.get('apply_leak_B', False))
+            c1, c2, c3, c4, c5 = st.columns(5)
+            st.session_state['leak_tau_min_B'] = c1.number_input("tau_min (B)", value=float(st.session_state['leak_tau_min_B']), step=0.1)
+            st.session_state['leak_tau_max_B'] = c2.number_input("tau_max (B)", value=float(st.session_state['leak_tau_max_B']), step=0.1)
+            st.session_state['leak_t_min_B'] = c3.number_input("t_min (B)", value=float(st.session_state['leak_t_min_B']), step=0.1)
+            st.session_state['leak_t_max_B'] = c4.number_input("t_max (B)", value=float(st.session_state['leak_t_max_B']), step=0.1)
+            
+            leak_methods_B = ["Average", "Fit"]
+            curr_meth_idx_B = leak_methods_B.index(st.session_state['leak_method_B']) if st.session_state['leak_method_B'] in leak_methods_B else 0
+            st.session_state['leak_method_B'] = c5.selectbox("Method (B)", options=leak_methods_B, index=curr_meth_idx_B)
+
+        order_options = ["Channel A first", "Channel B first", "Simultaneous"]
+        curr_order_idx = order_options.index(st.session_state.get('leak_sub_order', "Channel A first"))
+        st.session_state['leak_sub_order'] = st.radio("Subtraction Order:", options=order_options, index=curr_order_idx, horizontal=True)
+
+        if st.button("Subtract Leak", width="stretch"):
+            scan = st.session_state.scan
+            with st.spinner("Processing Leak Subtraction..."):
+                current_no_bg = scan.NL.copy()
+                fit_results_desc = []
+                
+                # Helpers for sub operations
+                def do_sub_A(input_bg):
+                    taumin, taumax = st.session_state['leak_tau_min'], st.session_state['leak_tau_max']
+                    tmin, tmax = st.session_state['leak_t_min'], st.session_state['leak_t_max']
+                    if st.session_state['leak_method'] == "Average":
+                        res = subtract_leak_NL(input_bg, taumin, taumax, tmin, tmax, tau_step=scan.tau_step)
+                        return res, "A: Averaging applied."
+                    else:
+                        res, fit_params = fit_leak_NL(input_bg, scan.A, taumin, taumax, tmin, tmax, tau_step=scan.tau_step)
+                        amp, phase = fit_params
+                        return res, f"A Fit: Amp = {amp:.4e}, Phase = {phase:.4f} rad"
+                
+                def do_sub_B(input_bg):
+                    from mcgillthz.twodim_analysis import subtract_still_leak_NL
+                    taumin_B, taumax_B = st.session_state['leak_tau_min_B'], st.session_state['leak_tau_max_B']
+                    tmin_B, tmax_B = st.session_state['leak_t_min_B'], st.session_state['leak_t_max_B']
+                    if st.session_state['leak_method_B'] == "Average":
+                        res = subtract_still_leak_NL(input_bg, taumin_B, taumax_B, tmin_B, tmax_B, tau_step=scan.tau_step)
+                        return res, "B: Averaging applied."
+                    else:
+                        res, fit_params_B = fit_leak_NL(input_bg, scan.B, taumin_B, taumax_B, tmin_B, tmax_B, tau_step=scan.tau_step)
+                        amp_B, phase_B = fit_params_B
+                        return res, f"B Fit: Amp = {amp_B:.4e}, Phase = {phase_B:.4f} rad"
+
+                order = st.session_state['leak_sub_order']
+                
+                if order == "Channel A first":
+                    if st.session_state['apply_leak_A']:
+                        current_no_bg, msg = do_sub_A(current_no_bg)
+                        fit_results_desc.append(msg)
+                    if st.session_state['apply_leak_B']:
+                        current_no_bg, msg = do_sub_B(current_no_bg)
+                        fit_results_desc.append(msg)
+                
+                elif order == "Channel B first":
+                    if st.session_state['apply_leak_B']:
+                        current_no_bg, msg = do_sub_B(current_no_bg)
+                        fit_results_desc.append(msg)
+                    if st.session_state['apply_leak_A']:
+                        current_no_bg, msg = do_sub_A(current_no_bg)
+                        fit_results_desc.append(msg)
+                        
+                elif order == "Simultaneous":
+                    leak_A_data = None
+                    leak_B_data = None
+                    
+                    if st.session_state['apply_leak_A']:
+                        res_A, msg_A = do_sub_A(scan.NL.copy())
+                        leak_A_data = scan.NL.drop(columns='time').values - res_A.drop(columns='time').values
+                        fit_results_desc.append(msg_A)
+                        
+                    if st.session_state['apply_leak_B']:
+                        res_B, msg_B = do_sub_B(scan.NL.copy())
+                        leak_B_data = scan.NL.drop(columns='time').values - res_B.drop(columns='time').values
+                        fit_results_desc.append(msg_B)
+                        
+                    current_data = scan.NL.drop(columns='time').values
+                    if leak_A_data is not None:
+                        current_data = current_data - leak_A_data
+                    if leak_B_data is not None:
+                        current_data = current_data - leak_B_data
+                        
+                    current_no_bg = pd.DataFrame(current_data, columns=scan.NL.columns[1:])
+                    current_no_bg.insert(0, 'time', scan.NL['time'].values)
+                
+                scan.no_bg = current_no_bg
+                st.session_state.scan = scan
+                st.session_state['leak_fit_results_desc'] = fit_results_desc
+                st.success("Leak subtracted successfully!")
+                
+        if 'leak_fit_results_desc' in st.session_state:
+            for desc in st.session_state['leak_fit_results_desc']:
+                st.info(f"✨ **{desc}**")
+                
+        colA, colB, colS = st.columns([4.5, 4.5, 1])
+        scan_t2 = st.session_state.scan
+        max_val_t2 = float(np.max(np.abs(scan_t2.NL.drop(columns='time').values)))
+        if hasattr(scan_t2, 'no_bg'):
+            max_val_t2 = max(max_val_t2, float(np.max(np.abs(scan_t2.no_bg.drop(columns='time').values))))
+            
+        with colS:
+            st.markdown("<br><br>", unsafe_allow_html=True)
+            t2_vmax = st.number_input("vmax", value=max_val_t2, step=0.01, format="%.4f", key='t2_vmax')
+
+        with colA:
+            fig1 = plotly_2d_map_simple(scan_t2.NL, "Before: Raw NL", vmin=-t2_vmax, vmax=t2_vmax)
+            
+            # Overlay region A
+            if st.session_state['apply_leak_A']:
+                taum = st.session_state['leak_tau_min']
+                tauM = st.session_state['leak_tau_max']
+                tm = st.session_state['leak_t_min']
+                tM = st.session_state['leak_t_max']
+                x_corners = [tm, tM, tM, tm, tm]
+                y_corners = [taum, taum, tauM, tauM, taum]
+                fig1.add_trace(go.Scatter(x=x_corners, y=y_corners, mode='lines', 
+                                         line=dict(color='black', width=2, dash='dash'), 
+                                         name='A Region', hoverinfo='skip'))
+            
+            # Overlay region B
+            if st.session_state['apply_leak_B']:
+                taum_B = st.session_state['leak_tau_min_B']
+                tauM_B = st.session_state['leak_tau_max_B']
+                tm_B = st.session_state['leak_t_min_B']
+                tM_B = st.session_state['leak_t_max_B']
+                x_corners_B = [tm_B, tM_B, tM_B, tm_B, tm_B]
+                y_corners_B = [taum_B, taum_B, tauM_B, tauM_B, taum_B]
+                fig1.add_trace(go.Scatter(x=x_corners_B, y=y_corners_B, mode='lines', 
+                                         line=dict(color='blue', width=2, dash='dash'), 
+                                         name='B Region', hoverinfo='skip'))
+                                         
+            st.plotly_chart(fig1, width="stretch")
+            
+        with colB:
+            if hasattr(scan_t2, 'no_bg'):
+                fig2 = plotly_2d_map_simple(scan_t2.no_bg, "After: Leak Subtracted NL", vmin=-t2_vmax, vmax=t2_vmax)
+                st.plotly_chart(fig2, width="stretch")
+            else:
+                st.info("Click 'Subtract Leak' to generate the corrected map.")
+
+# ==========================================
+# TAB 3: Individual FFTs & TDS
+# ==========================================
+with tab3:
+    st.header("3. Individual FFTs & THz-TDS")
     if st.session_state.scan is None:
         st.info("Please load data in Tab 1 first.")
     else:
@@ -705,7 +905,7 @@ with tab2:
                 scan = st.session_state.scan
                 
                 
-                # Compute Sample FFTs
+                # Compute Sample FFTs (use scan.no_bg!)
                 fft_A, _ = do_fft_all_taus(scan.A, window=w_type_backend, 
                                            min_time=st.session_state['fft_min_time'], 
                                            max_time=st.session_state['fft_max_time'], 
@@ -718,7 +918,7 @@ with tab2:
                                            min_time=st.session_state['fft_min_time'], 
                                            max_time=st.session_state['fft_max_time'], 
                                            pad_power2=st.session_state['fft_pad_p2'])
-                fft_NL, _ = do_fft_all_taus(scan.NL, window=w_type_backend, 
+                fft_NL, _ = do_fft_all_taus(scan.no_bg, window=w_type_backend, 
                                            min_time=st.session_state['fft_min_time'], 
                                            max_time=st.session_state['fft_max_time'], 
                                            pad_power2=st.session_state['fft_pad_p2'])
@@ -778,8 +978,8 @@ with tab2:
                                            pad_power2=st.session_state['fft_pad_p2'])
 
             data_AB_arr = np.array([scan.AB['time'], scan.AB[col_match]])
-            # Apply multiplier here
-            data_NL_arr = np.array([scan.NL['time'], scan.NL[col_match] * nl_mult])
+            # Apply multiplier and use scan.no_bg
+            data_NL_arr = np.array([scan.no_bg['time'], scan.no_bg[col_match] * nl_mult])
             
             fft_AB_arr = do_fft(data_AB_arr, window=w_type_backend, 
                                            min_time=st.session_state['fft_min_time'], 
@@ -860,8 +1060,8 @@ with tab2:
                         ref_alpha_A = np.log(np.clip(ref_fft_A_arr[1], eps, None))
                         ref_alpha_B = np.log(np.clip(ref_fft_B_arr[1], eps, None))
                         
-                        fig_abs.add_trace(go.Scatter(x=st.session_state.fft_A['freq'], y=alpha_A, name='THz A', line=dict(color='red')))
-                        fig_abs.add_trace(go.Scatter(x=st.session_state.fft_A['freq'], y=alpha_B, name='THz B', line=dict(color='blue')))
+                        fig_abs.add_trace(go.Scatter(x=T_A[0], y=alpha_A, name='THz A', line=dict(color='red')))
+                        fig_abs.add_trace(go.Scatter(x=T_B[0], y=alpha_B, name='THz B', line=dict(color='blue')))
                         
                         fig_abs.add_trace(go.Scatter(x=ref_fft_A_arr[0], y=ref_alpha_A, name='Ref A (log FFT)', line=dict(color='red', dash='dash'), opacity=0.4))
                         fig_abs.add_trace(go.Scatter(x=ref_fft_B_arr[0], y=ref_alpha_B, name='Ref B (log FFT)', line=dict(color='blue', dash='dash'), opacity=0.4))
@@ -878,89 +1078,12 @@ with tab2:
                     st.error(f"Error calculating THz-TDS Transmission: {e}")
 
 # ==========================================
-# TAB 3: Subtract Leak NL
-# ==========================================
-with tab3:
-    st.header("3. Subtract Leaked Channel")
-    if st.session_state.scan is None:
-        st.info("Please load data in Tab 1 first.")
-    else:
-        c1, c2, c3, c4, c5 = st.columns(5)
-        st.session_state['leak_tau_min'] = c1.number_input("tau_min", value=float(st.session_state['leak_tau_min']), step=0.1)
-        st.session_state['leak_tau_max'] = c2.number_input("tau_max", value=float(st.session_state['leak_tau_max']), step=0.1)
-        st.session_state['leak_t_min'] = c3.number_input("t_min", value=float(st.session_state['leak_t_min']), step=0.1)
-        st.session_state['leak_t_max'] = c4.number_input("t_max", value=float(st.session_state['leak_t_max']), step=0.1)
-        
-        leak_methods = ["Average", "Fit"]
-        curr_meth_idx = leak_methods.index(st.session_state['leak_method']) if st.session_state['leak_method'] in leak_methods else 0
-        st.session_state['leak_method'] = c5.selectbox("Method", options=leak_methods, index=curr_meth_idx)
-
-        if st.button("Subtract Leak", width="stretch"):
-            scan = st.session_state.scan
-            with st.spinner(f"Processing Leak Subtraction ({st.session_state['leak_method']})..."):
-                if st.session_state['leak_method'] == "Average":
-                    scan.no_bg = subtract_leak_NL(scan.NL, st.session_state['leak_tau_min'], st.session_state['leak_tau_max'], 
-                                                  st.session_state['leak_t_min'], st.session_state['leak_t_max'])
-                else:
-                    # Fitting method
-                    scan.no_bg, st.session_state['leak_fit_params'] = fit_leak_NL(scan.NL, scan.A, 
-                                                                                st.session_state['leak_tau_min'], st.session_state['leak_tau_max'],
-                                                                                st.session_state['leak_t_min'], st.session_state['leak_t_max'])
-                
-                st.session_state.scan = scan
-                st.success("Leak subtracted successfully!")
-        
-        if st.session_state['leak_method'] == "Fit" and 'leak_fit_params' in st.session_state:
-            amp, phase = st.session_state['leak_fit_params']
-            st.info(f"✨ **Fitted Parameter:** Amplitude = {amp:.4e}, Phase = {phase:.4f} rad")
-                
-        colA, colB, colS = st.columns([4.5, 4.5, 1])
-        scan_t3 = st.session_state.scan
-        max_val_t3 = float(np.max(np.abs(scan_t3.NL.drop(columns='time').values)))
-        if hasattr(scan_t3, 'no_bg'):
-            max_val_t3 = max(max_val_t3, float(np.max(np.abs(scan_t3.no_bg.drop(columns='time').values))))
-            
-        with colS:
-            st.markdown("<br><br>", unsafe_allow_html=True)
-            t3_vmax = st.number_input("vmax", value=max_val_t3, step=0.01, format="%.4f", key='t3_vmax')
-
-        with colA:
-            fig1 = plotly_2d_map_simple(scan_t3.NL, "Before: Raw NL", vmin=-t3_vmax, vmax=t3_vmax)
-            taum = st.session_state['leak_tau_min']
-            tauM = st.session_state['leak_tau_max']
-            tm = st.session_state['leak_t_min']
-            tM = st.session_state['leak_t_max']
-            
-            if st.session_state['leak_method'] == "Average":
-                # Parallelogram due to shifting logic
-                x_corners = [tm - taum, tM - taum, tM - tauM, tm - tauM, tm - taum]
-                y_corners = [taum, taum, tauM, tauM, taum]
-                region_name = 'Averaging Region'
-            else:
-                # Simple rectangle for fitting
-                x_corners = [tm, tM, tM, tm, tm]
-                y_corners = [taum, taum, tauM, tauM, taum]
-                region_name = 'Fitting Region'
-
-            fig1.add_trace(go.Scatter(x=x_corners, y=y_corners, mode='lines', 
-                                     line=dict(color='black', width=2, dash='dash'), 
-                                     name=region_name, hoverinfo='skip'))
-            st.plotly_chart(fig1, width="stretch")
-            
-        with colB:
-            if hasattr(scan_t3, 'no_bg'):
-                fig2 = plotly_2d_map_simple(scan_t3.no_bg, "After: Leak Subtracted NL", vmin=-t3_vmax, vmax=t3_vmax)
-                st.plotly_chart(fig2, width="stretch")
-            else:
-                st.info("Click 'Subtract Leak' to generate the corrected map.")
-
-# ==========================================
 # TAB 4: Windowing
 # ==========================================
 with tab4:
     st.header("4. Window the Data")
     if st.session_state.scan is None or not hasattr(st.session_state.scan, 'no_bg'):
-        st.info("Please complete Tab 3 (Subtract Leak) first.")
+        st.info("Please complete Tab 2 (Subtract Leak) first.")
     else:
         st.subheader("Probe Time (t) Parameters")
         c1, c2, c3, c4 = st.columns(4)
@@ -1064,7 +1187,7 @@ with tab5:
             if st.button("💾 Save Parameters to Config", width="stretch"):
                 base_dir = os.path.dirname(st.session_state.base_name)
                 config_path = os.path.join(base_dir, "analysis_config.json")
-                config_data = {k: st.session_state[k] for k in KEYS_TO_SAVE if k in st.session_state}
+                config_data = get_formatted_config_dict(st.session_state)
                 try:
                     with open(config_path, 'w') as f:
                         json.dump(config_data, f, indent=4)
@@ -1448,7 +1571,7 @@ with tab7:
             if st.button("💾 Save Parameters to Config", width="stretch", key="t7_save"):
                 base_dir = os.path.dirname(st.session_state.base_name)
                 config_path = os.path.join(base_dir, "analysis_config.json")
-                config_data = {k: st.session_state[k] for k in KEYS_TO_SAVE if k in st.session_state}
+                config_data = get_formatted_config_dict(st.session_state)
                 try:
                     with open(config_path, 'w') as f:
                         json.dump(config_data, f, indent=4)
@@ -1479,7 +1602,7 @@ with tab7:
                     fft_B_win_amp_df_t7, fft_B_win_phase_df_t7 = do_fft_all_taus(scan.B, window=w_type_backend, min_time=st.session_state['t7_fft_min_t'], max_time=st.session_state['t7_fft_max_t'], pad_power2=pad_p2)
                     scan.fft_B_avg_t7 = pd.concat([fft_B_win_amp_df_t7.iloc[:,0], fft_B_win_amp_df_t7.iloc[:,1:] * np.exp(-1J*fft_B_win_phase_df_t7.iloc[:,1:])], axis=1).drop(columns='freq').values.mean(axis=1)
                     fft_A_win_amp_df_t7, fft_A_win_phase_df_t7 = do_fft_all_taus(scan.A, window=w_type_backend, min_time=st.session_state['t7_fft_min_t'], max_time=st.session_state['t7_fft_max_t'], pad_power2=pad_p2)
-                    scan.fft_A_avg_t7 = pd.concat([fft_A_win_amp_df_t7.iloc[:,0], fft_A_win_amp_df_t7.iloc[:,1:] * np.exp(-1J*fft_A_win_phase_df_t7.iloc[:,1:])], axis=1).drop(columns='freq').values.mean(axis=1)
+                    scan.fft_A_avg_t7 = pd.concat([fft_A_win_amp_df_t7.iloc[:,0], fft_A_win_amp_df_t7.iloc[:,1:] * np.exp(-1J*fft_A_win_phase_df_t7.iloc[:,1:])], axis=1).drop(columns='freq').values.mean(axis=1) # Remove average here
 
             if hasattr(scan, 'filtered_df') and scan.filtered_df is not None:
                 # --- MAPS ---

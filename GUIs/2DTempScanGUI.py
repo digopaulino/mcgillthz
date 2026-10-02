@@ -394,7 +394,15 @@ with tab1:
             }
 
             if os.path.exists(config_path):
-                with open(config_path, 'r') as f: cfg = json.load(f)
+                with open(config_path, 'r') as f:
+                    raw_cfg = json.load(f)
+                cfg = {}
+                for k, v in raw_cfg.items():
+                    if k in ['plotting', 'active', 'active_plotting', 'plotting_settings'] and isinstance(v, dict):
+                        for pk, pv in v.items():
+                            cfg[pk] = pv
+                    else:
+                        cfg[k] = v
                 for k, v in defaults.items():
                     if k not in cfg: cfg[k] = v
                 st.session_state.config_loaded = cfg
@@ -414,19 +422,72 @@ with tab1:
                 status.text(f"Processing: {os.path.basename(base)} ({T} K)...")
                 try:
                     scan = THzExp(base, calibration_file=calib_path if use_calib else None, shift_times=True, verbose=False)
+                    
+                    # 1. Channel Leakage Subtraction (Done first on raw scan.NL)
+                    current_no_bg = scan.NL.copy()
+                    # Subtraction Helpers
+                    def do_sub_A(input_bg):
+                        taumin, taumax = cfg.get('leak_tau_min', 0.0), cfg.get('leak_tau_max', 5.0)
+                        tmin, tmax = cfg.get('leak_t_min', -7.0), cfg.get('leak_t_max', -1.0)
+                        if cfg.get('leak_method', 'Fit') == 'Average':
+                            return subtract_leak_NL(input_bg, taumin, taumax, tmin, tmax, tau_step=scan.tau_step)
+                        else:
+                            res, _ = fit_leak_NL(input_bg, scan.A, taumin, taumax, tmin, tmax, tau_step=scan.tau_step)
+                            return res
+                    
+                    def do_sub_B(input_bg):
+                        from mcgillthz.twodim_analysis import subtract_still_leak_NL
+                        taumin_B, taumax_B = cfg.get('leak_tau_min_B', 0.0), cfg.get('leak_tau_max_B', 1.0)
+                        tmin_B, tmax_B = cfg.get('leak_t_min_B', -1.0), cfg.get('leak_t_max_B', 2.0)
+                        if cfg.get('leak_method_B', 'Average') == 'Average':
+                            return subtract_still_leak_NL(input_bg, taumin_B, taumax_B, tmin_B, tmax_B, tau_step=scan.tau_step)
+                        else:
+                            res, _ = fit_leak_NL(input_bg, scan.B, taumin_B, taumax_B, tmin_B, tmax_B, tau_step=scan.tau_step)
+                            return res
+
+                    order = cfg.get('leak_sub_order', 'Channel A first')
+                    
+                    if order == "Channel A first":
+                        if cfg.get('apply_leak_A', True):
+                            current_no_bg = do_sub_A(current_no_bg)
+                        if cfg.get('apply_leak_B', False):
+                            current_no_bg = do_sub_B(current_no_bg)
+                            
+                    elif order == "Channel B first":
+                        if cfg.get('apply_leak_B', False):
+                            current_no_bg = do_sub_B(current_no_bg)
+                        if cfg.get('apply_leak_A', True):
+                            current_no_bg = do_sub_A(current_no_bg)
+                            
+                    elif order == "Simultaneous":
+                        leak_A_data = None
+                        leak_B_data = None
+                        if cfg.get('apply_leak_A', True):
+                            res_A = do_sub_A(scan.NL.copy())
+                            leak_A_data = scan.NL.drop(columns='time').values - res_A.drop(columns='time').values
+                        if cfg.get('apply_leak_B', False):
+                            res_B = do_sub_B(scan.NL.copy())
+                            leak_B_data = scan.NL.drop(columns='time').values - res_B.drop(columns='time').values
+                            
+                        current_data = scan.NL.drop(columns='time').values
+                        if leak_A_data is not None:
+                            current_data = current_data - leak_A_data
+                        if leak_B_data is not None:
+                            current_data = current_data - leak_B_data
+                        current_no_bg = pd.DataFrame(current_data, columns=scan.NL.columns[1:])
+                        current_no_bg.insert(0, 'time', scan.NL['time'].values)
+
+                    scan.no_bg = current_no_bg
+
+                    # 2. Individual FFTs (using leakage-subtracted scan.no_bg for NL)
                     scan.fft_A, _ = do_fft_all_taus(scan.A, window=w_type_fft, min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
                     scan.fft_B, _ = do_fft_all_taus(scan.B, window=w_type_fft, min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
                     scan.fft_AB, _ = do_fft_all_taus(scan.AB, window=w_type_fft, min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
-                    scan.fft_NL, _ = do_fft_all_taus(scan.NL, window=w_type_fft, min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
+                    scan.fft_NL, _ = do_fft_all_taus(scan.no_bg, window=w_type_fft, min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
 
                     a_max = np.nanmax(np.abs(scan.fft_A.drop(columns='freq').values))
                     b_max = np.nanmax(np.abs(scan.fft_B.drop(columns='freq').values))
                     global_max_fft = max(global_max_fft, a_max, b_max)
-                    
-                    if cfg.get('leak_method', 'Average') == 'Average':
-                        scan.no_bg = subtract_leak_NL(scan.NL, cfg['leak_tau_min'], cfg['leak_tau_max'], cfg['leak_t_min'], cfg['leak_t_max'])
-                    else:
-                        scan.no_bg, _ = fit_leak_NL(scan.NL, scan.A, cfg['leak_tau_min'], cfg['leak_tau_max'], cfg['leak_t_min'], cfg['leak_t_max'])
 
                     t_win = (cfg['win_w_type'], cfg['win_tukey_alpha']) if cfg['win_w_type'] == 'tukey' else cfg['win_w_type']
                     scan.windowed = window_2d(scan.no_bg, t_window=t_win, 

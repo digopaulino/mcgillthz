@@ -120,12 +120,13 @@ def update_dataset_flags(base_path):
         st.session_state.datasets[base_path]['noisy'] = st.session_state[f"cb_noisy_{base_path}"]
         st.session_state.datasets[base_path]['cleared'] = st.session_state[f"cb_cleared_{base_path}"]
 
-def auto_correct_dataset(base_path, threshold_corr, amp_tolerance=0.5, N=50, scan_orig=None):
+def auto_correct_dataset(base_path, threshold_corr, amp_tolerance=0.5, N=50, scan_orig=None, check_sign_flip=False):
     """Runs the correction pipeline on a single dataset automatically."""
     if scan_orig is None:
         scan_orig = THzExp(base_path, shift_times=True, verbose=False) 
-    flip_indices, flip_types = scan_orig.detect_flips(threshold_corr=threshold_corr, amp_tolerance=amp_tolerance, N=N)
+    flip_indices, flip_types = scan_orig.detect_flips(threshold_corr=threshold_corr, amp_tolerance=amp_tolerance, N=N, check_sign_flip=check_sign_flip)
     scan_corrected = THzExp(base_path, shift_times=True, verbose=False)
+    taus = scan_orig.A.columns[1:].astype(float)
     
     if len(flip_indices) == 0:
         return {
@@ -136,13 +137,31 @@ def auto_correct_dataset(base_path, threshold_corr, amp_tolerance=0.5, N=50, sca
         }
     else:
         flips_info = []
+        pending_flips = []
         for i, t in zip(flip_indices, flip_types):
-            method = scan_corrected.check_flip_and_correct(i, t)
-            flips_info.append({'tau_idx': i, 'type': t, 'how': method})
+            if t == 'A':
+                # Apply only Method 2 (Analytical Flip) for Type A flips
+                scan_corrected.NL, scan_corrected.AB, scan_corrected.A, scan_corrected.B = scan_corrected.correct_flip(i, t, how=2)
+                method_used = 2
+                def_meth = "Method 2: Analytical Flip"
+            else:
+                # Use standard check_flip_and_correct for Type B and both
+                method_used = scan_corrected.check_flip_and_correct(i, t)
+                if method_used == 1:
+                    def_meth = "Method 1: Averaging"
+                elif method_used == 2:
+                    def_meth = "Method 2: Analytical Flip"
+                else:
+                    def_meth = "Automatic"
+            
+            flips_info.append({'tau_idx': i, 'type': t, 'how': method_used})
+            pending_flips.append({
+                'idx': i, 'type': t, 'tau': taus[i], 'selected': True, 'method': def_meth
+            })
         return {
             'scan_original': scan_orig, 'scan_corrected': scan_corrected,
-            'flips': flips_info, 'pending_flips': [],
-            'status': f'🛠️ Corrected {len(flips_info)} flips.',
+            'flips': flips_info, 'pending_flips': pending_flips,
+            'status': f'🛠️ Detected {len(flips_info)} potential flips.',
             'is_saved': False, 'noisy': False, 'cleared': False
         }
 
@@ -256,13 +275,14 @@ else:
         st.warning("🔒 This scan is cleared and locked. Uncheck the lock (🔒) in the sidebar to edit.")
 
     with st.expander("⚙️ Re-evaluate Flip Detection", expanded=not is_cleared):
-        c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
+        c1, c2, c3, c4, c5 = st.columns([1, 1, 1, 1.2, 1])
         new_thresh = c1.number_input("Min Correlation", value=0.5, step=0.01, min_value=0.0, max_value=1.0, key=f"thresh_{selected_base_path}", disabled=is_cleared)
         new_amp = c2.number_input("Amp Tolerance", value=0.5, step=0.1, key=f"amp_{selected_base_path}", disabled=is_cleared)
         new_N = c3.number_input("Window (N)", value=50, step=5, key=f"N_{selected_base_path}", disabled=is_cleared)
+        new_sign = c4.checkbox("Check Sign Flip", value=True, key=f"sign_{selected_base_path}", disabled=is_cleared)
         
-        if c4.button("Re-detect", width="stretch", disabled=is_cleared, key=f"redetect_{selected_base_path}"):
-            indices, types = data['scan_original'].detect_flips(threshold_corr=new_thresh, amp_tolerance=new_amp, N=new_N)
+        if c5.button("Re-detect", width="stretch", disabled=is_cleared, key=f"redetect_{selected_base_path}"):
+            indices, types = data['scan_original'].detect_flips(threshold_corr=new_thresh, amp_tolerance=new_amp, N=new_N, check_sign_flip=new_sign)
             taus = data['scan_original'].A.columns[1:].astype(float)
             pending = []
             for i, t in zip(indices, types):

@@ -183,12 +183,13 @@ def update_dataset_flags(base_path):
         st.session_state.datasets[base_path]['noisy'] = st.session_state[f"cb_noisy_{base_path}"]
         st.session_state.datasets[base_path]['cleared'] = st.session_state[f"cb_cleared_{base_path}"]
 
-def auto_correct_dataset(base_path, threshold_corr, amp_tolerance=0.5, N=50, scan_orig=None):
+def auto_correct_dataset(base_path, threshold_corr, amp_tolerance=0.5, N=50, scan_orig=None, check_sign_flip=False):
     """Runs the correction pipeline on a single dataset automatically."""
     if scan_orig is None:
         scan_orig = THzExp(base_path, shift_times=True, verbose=False) 
-    flip_indices, flip_types = scan_orig.detect_flips(threshold_corr=threshold_corr, amp_tolerance=amp_tolerance, N=N)
+    flip_indices, flip_types = scan_orig.detect_flips(threshold_corr=threshold_corr, amp_tolerance=amp_tolerance, N=N, check_sign_flip=check_sign_flip)
     scan_corrected = THzExp(base_path, shift_times=True, verbose=False)
+    taus = scan_orig.A.columns[1:].astype(float)
     
     if len(flip_indices) == 0:
         return {
@@ -199,13 +200,31 @@ def auto_correct_dataset(base_path, threshold_corr, amp_tolerance=0.5, N=50, sca
         }
     else:
         flips_info = []
+        pending_flips = []
         for i, t in zip(flip_indices, flip_types):
-            method = scan_corrected.check_flip_and_correct(i, t)
-            flips_info.append({'tau_idx': i, 'type': t, 'how': method})
+            if t == 'A':
+                # Apply only Method 2 (Analytical Flip) for Type A flips
+                scan_corrected.NL, scan_corrected.AB, scan_corrected.A, scan_corrected.B = scan_corrected.correct_flip(i, t, how=2)
+                method_used = 2
+                def_meth = "Method 2: Analytical Flip"
+            else:
+                # Use standard check_flip_and_correct for Type B and both
+                method_used = scan_corrected.check_flip_and_correct(i, t)
+                if method_used == 1:
+                    def_meth = "Method 1: Averaging"
+                elif method_used == 2:
+                    def_meth = "Method 2: Analytical Flip"
+                else:
+                    def_meth = "Automatic"
+            
+            flips_info.append({'tau_idx': i, 'type': t, 'how': method_used})
+            pending_flips.append({
+                'idx': i, 'type': t, 'tau': taus[i], 'selected': True, 'method': def_meth
+            })
         return {
             'scan_original': scan_orig, 'scan_corrected': scan_corrected,
-            'flips': flips_info, 'pending_flips': [],
-            'status': f'🛠️ Corrected {len(flips_info)} flips.',
+            'flips': flips_info, 'pending_flips': pending_flips,
+            'status': f'🛠️ Detected {len(flips_info)} potential flips.',
             'is_saved': False, 'noisy': False, 'cleared': False
         }
 
@@ -307,16 +326,17 @@ with tab_correction:
         st.info("👈 Use the sidebar to load files.")
     else:
         st.subheader("Batch Auto-Correction")
-        bc1, bc2, bc3, bc4 = st.columns([1, 1, 1, 1])
+        bc1, bc2, bc3, bc4, bc5 = st.columns([1, 1, 1, 1.2, 1])
         threshold = bc1.number_input("Global Min Correlation", value=0.5, step=0.01, min_value=0.0, max_value=1.0)
         amp_tol = bc2.number_input("Global Amp Tolerance", value=0.5, step=0.1)
         N_param = bc3.number_input("Window Size (N)", value=50, step=5)
-        if bc4.button("🛠️ Auto-Correct All", width="stretch"):
+        check_sign = bc4.checkbox("Check Sign Flip", value=True)
+        if bc5.button("🛠️ Auto-Correct All", width="stretch"):
             progress_bar = st.progress(0)
             for idx, base in enumerate(st.session_state.dataset_list):
                 try:
                     old_noisy, old_cleared = st.session_state.datasets[base].get('noisy', False), st.session_state.datasets[base].get('cleared', False)
-                    new_data = auto_correct_dataset(base, threshold, amp_tolerance=amp_tol, N=N_param)
+                    new_data = auto_correct_dataset(base, threshold, amp_tolerance=amp_tol, N=N_param, check_sign_flip=check_sign)
                     new_data['noisy'], new_data['cleared'] = old_noisy, old_cleared
                     st.session_state.datasets[base] = new_data
                 except Exception as e: st.error(f"Error processing {os.path.basename(base)}: {e}")
@@ -336,13 +356,14 @@ with tab_correction:
 
             # Re-evaluate section with Pending Flips
             with st.expander("⚙️ Re-evaluate Dataset with New Thresholds"):
-                c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
+                c1, c2, c3, c4, c5 = st.columns([1, 1, 1, 1.2, 1])
                 new_thresh = c1.number_input("Min Correlation", value=0.5, step=0.01, min_value=0.0, max_value=1.0, key=f"thresh_{selected_base_path}", disabled=is_cleared)
                 new_amp = c2.number_input("Amp Tolerance", value=0.5, step=0.1, key=f"amp_{selected_base_path}", disabled=is_cleared)
                 new_N = c3.number_input("Window (N)", value=50, step=5, key=f"N_{selected_base_path}", disabled=is_cleared)
+                new_sign = c4.checkbox("Check Sign Flip", value=True, key=f"sign_{selected_base_path}", disabled=is_cleared)
                 
-                if c4.button("Re-detect", width="stretch", disabled=is_cleared, key=f"redetect_{selected_base_path}"):
-                    indices, types = data['scan_original'].detect_flips(threshold_corr=new_thresh, amp_tolerance=new_amp, N=new_N)
+                if c5.button("Re-detect", width="stretch", disabled=is_cleared, key=f"redetect_{selected_base_path}"):
+                    indices, types = data['scan_original'].detect_flips(threshold_corr=new_thresh, amp_tolerance=new_amp, N=new_N, check_sign_flip=new_sign)
                     taus = data['scan_original'].A.columns[1:].astype(float)
                     
                     pending = []
@@ -532,16 +553,15 @@ with tab_averaging:
 
 # --- TAB 3: MERGING ---
 with tab_merging:
-    if not st.session_state.averaged_scans:
-        st.info("No averaged scans found in memory. Please average and save scans in Tab 2 first.")
+    if not st.session_state.averaged_scans and not st.session_state.dataset_list:
+        st.info("No scans found in memory. Please load datasets or average scans in Tab 2 first.")
     else:
-        st.header("Merge Two Scans Along Real Time Axis")
-        st.markdown("Select two scans to merge along the real time axis. The transition region will be smoothly averaged.")
+        st.header("Merge Multiple Scans Along Real Time Axis")
+        st.markdown("Select two or more scans to merge along the real time axis. Overlapping transition regions will be smoothly blended.")
         
         # --- Source Selection ---
         source_opt = st.radio("Source of Scans:", ["Averaged Scans (Memory)", "All Loaded Datasets"], horizontal=True)
         
-        col_m1, col_m2 = st.columns(2)
         if source_opt == "Averaged Scans (Memory)":
             if not st.session_state.averaged_scans:
                 st.warning("No averaged scans in memory. Use Tab 2 first or switch source.")
@@ -551,8 +571,13 @@ with tab_merging:
         else:
             avg_list = list(st.session_state.dataset_list)
             
-        scan1_key = col_m1.selectbox("Select Scan 1 (Earlier)", options=avg_list, format_func=os.path.basename, key="merge_scan1")
-        scan2_key = col_m2.selectbox("Select Scan 2 (Later)", options=avg_list, format_func=os.path.basename, key="merge_scan2")
+        selected_scan_keys = st.multiselect(
+            "Select Scans to Merge (2 or more):",
+            options=avg_list,
+            default=avg_list[:2] if len(avg_list) >= 2 else avg_list,
+            format_func=os.path.basename,
+            key="merge_scans_multiselect"
+        )
 
         st.subheader("Optional Calibration")
         c_cal1, c_cal2 = st.columns([1, 4])
@@ -563,145 +588,240 @@ with tab_merging:
         st.session_state.merge_calib = c_cal2.text_input("Calibration File Path", value=st.session_state.get('merge_calib', ''))
 
         # Clear preview if selections change
-        if st.session_state.get('last_merge_pair') != (scan1_key, scan2_key, st.session_state.get('merge_calib'), source_opt):
+        current_selection_state = (tuple(selected_scan_keys), st.session_state.get('merge_calib'), source_opt)
+        if st.session_state.get('last_merge_selection') != current_selection_state:
             st.session_state.merged_output = None
-            st.session_state.last_merge_pair = (scan1_key, scan2_key, st.session_state.get('merge_calib'), source_opt)
+            st.session_state.last_merge_selection = current_selection_state
 
-        if scan1_key and scan2_key:
-            if source_opt == "Averaged Scans (Memory)":
-                s1 = st.session_state.averaged_scans[scan1_key]
-                s2 = st.session_state.averaged_scans[scan2_key]
-            else:
-                # We need to wrap or ensure THzExp has apply_calibration
-                # For safety, let's create AveragedScan objects from them
-                d1 = st.session_state.datasets[scan1_key]['scan_corrected']
-                d2 = st.session_state.datasets[scan2_key]['scan_corrected']
-                s1 = AveragedScan(d1.A, d1.B, d1.AB, d1.metadata)
-                s2 = AveragedScan(d2.A, d2.B, d2.AB, d2.metadata)
+        if len(selected_scan_keys) < 2:
+            st.warning("Please select at least 2 scans to merge.")
+        else:
+            # 1. Load scan objects
+            scans_raw = []
+            for key in selected_scan_keys:
+                if source_opt == "Averaged Scans (Memory)":
+                    scans_raw.append((key, st.session_state.averaged_scans[key]))
+                else:
+                    d = st.session_state.datasets[key]['scan_corrected']
+                    scans_raw.append((key, AveragedScan(d.A, d.B, d.AB, d.metadata)))
             
             # Apply calibration if requested
             if st.session_state.get('merge_calib'):
                 with st.spinner("Applying calibration..."):
-                    s1.apply_calibration(st.session_state.merge_calib)
-                    s2.apply_calibration(st.session_state.merge_calib)
-            
-            # Reconstruct time relative to scan start (0 to duration)
-            # This is necessary because s1.A['time'] might be zeroed at peak.
-            t1_rel = s1.A['time'].values - s1.A['time'].values[0]
-            t2_rel = s2.A['time'].values - s2.A['time'].values[0]
-            
-            # Use user-defined factor: -stage (mm) / 0.1499 -> ps
-            offset1 = -float(s1.metadata['stage2']) / 0.1499
-            offset2 = -float(s2.metadata['stage2']) / 0.1499
-            
-            t1_raw = t1_rel + offset1
-            t2_raw = t2_rel + offset2
-            
-            # Global shift so start of scan is 0
-            t_min_abs = min(t1_raw.min(), t2_raw.min())
-            t1_abs = t1_raw - t_min_abs
-            t2_abs = t2_raw - t_min_abs
-            
-            st.info(f"Scan 1: {t1_abs.min():.2f} to {t1_abs.max():.2f} ps | Scan 2: {t2_abs.min():.2f} to {t2_abs.max():.2f} ps")
-            
-            # Transition boundaries (intersection of the two windows)
-            t_start_overlap = max(t1_abs.min(), t2_abs.min())
-            t_end_overlap = min(t1_abs.max(), t2_abs.max())
+                    for _, s in scans_raw:
+                        s.apply_calibration(st.session_state.merge_calib)
 
-            if t_start_overlap >= t_end_overlap:
-                st.warning("No overlap detected between the two scans.")
-            else:
-                st.success(f"Overlap region detected: {t_start_overlap:.2f} to {t_end_overlap:.2f} ps")
+            # Compute relative time and raw stage offset for sorting
+            scan_time_info = []
+            for key, s in scans_raw:
+                t_rel = s.A['time'].values - s.A['time'].values[0]
+                offset = -float(s.metadata.get('stage2', 0.0)) / 0.1499
+                t_raw = t_rel + offset
+                scan_time_info.append({
+                    'key': key,
+                    'scan': s,
+                    't_raw': t_raw,
+                    't_raw_min': t_raw.min(),
+                    't_raw_max': t_raw.max(),
+                    'name': os.path.basename(key)
+                })
             
+            # Sort scans chronologically by t_raw_min
+            scan_time_info.sort(key=lambda x: x['t_raw_min'])
+            
+            # Global time shift so earliest scan starts at 0
+            t_min_abs = min(info['t_raw_min'] for info in scan_time_info)
+            for info in scan_time_info:
+                info['t_abs'] = info['t_raw'] - t_min_abs
+                info['t_min'] = info['t_abs'].min()
+                info['t_max'] = info['t_abs'].max()
+                
+            info_strs = [f"Scan {i+1} ({info['name']}): {info['t_min']:.2f} to {info['t_max']:.2f} ps" for i, info in enumerate(scan_time_info)]
+            st.info(" | ".join(info_strs))
+
+            # Calculate overlaps between consecutive pairs
+            overlaps = []
+            has_no_overlap = False
+            for i in range(len(scan_time_info) - 1):
+                o_start = max(scan_time_info[i]['t_min'], scan_time_info[i+1]['t_min'])
+                o_end = min(scan_time_info[i]['t_max'], scan_time_info[i+1]['t_max'])
+                overlaps.append((o_start, o_end))
+                if o_start >= o_end:
+                    has_no_overlap = True
+                    st.warning(f"No overlap between Scan {i+1} ({scan_time_info[i]['name']}) and Scan {i+2} ({scan_time_info[i+1]['name']}).")
+                else:
+                    st.success(f"Overlap region {i+1}-{i+2}: {o_start:.2f} to {o_end:.2f} ps")
+
             if st.button("🚀 Preview Merge", type="secondary", width="stretch"):
                 with st.spinner("Computing merge..."):
                     try:
-                        # 1. Common time axis
-                        dt = np.mean(np.diff(t1_abs))
-                        t_merged = np.arange(0, max(t1_abs.max(), t2_abs.max()) + dt/2, dt)
+                        # Common time axis
+                        diffs = []
+                        for info in scan_time_info:
+                            d = np.diff(info['t_abs'])
+                            d_valid = d[np.isfinite(d) & (d > 0)]
+                            if len(d_valid) > 0:
+                                diffs.append(np.mean(d_valid))
+                        dt = float(np.mean(diffs)) if len(diffs) > 0 else 0.05
+                        if np.isnan(dt) or dt <= 0:
+                            dt = 0.05
+
+                        t_max_all = float(max(info['t_max'] for info in scan_time_info))
+                        if np.isnan(t_max_all) or t_max_all <= 0:
+                            t_max_all = max(float(info['t_min']) + 1.0 for info in scan_time_info)
+
+                        num_pts = max(2, int(np.round(t_max_all / dt)) + 1)
+                        t_merged = np.linspace(0.0, t_max_all, num_pts)
+                        M = len(t_merged)
+                        N = len(scan_time_info)
                         
-                        # 2. Smooth weighting ramp
-                        def get_weight(t):
-                            if t <= t_start_overlap: return 0.0
-                            if t >= t_end_overlap: return 1.0
-                            return (t - t_start_overlap) / (t_end_overlap - t_start_overlap)
+                        # Multi-scan linear ramp weights
+                        W = np.zeros((N, M))
+                        scan_bounds = [(info['t_min'], info['t_max']) for info in scan_time_info]
                         
-                        weights = np.array([get_weight(t) for t in t_merged])
-                        tau_cols = s1.A.columns[1:]
+                        for m, t in enumerate(t_merged):
+                            for k in range(N):
+                                t_min_k, t_max_k = scan_bounds[k]
+                                if t < t_min_k or t > t_max_k:
+                                    W[k, m] = 0.0
+                                    continue
+                                w_left = 1.0
+                                w_right = 1.0
+                                if k > 0:
+                                    o_s_prev, o_e_prev = overlaps[k - 1]
+                                    if o_e_prev > o_s_prev:
+                                        if t < o_s_prev: w_left = 0.0
+                                        elif t <= o_e_prev: w_left = (t - o_s_prev) / (o_e_prev - o_s_prev)
+                                        else: w_left = 1.0
+                                    else: w_left = 1.0 if t >= o_s_prev else 0.0
+                                if k < N - 1:
+                                    o_s_next, o_e_next = overlaps[k]
+                                    if o_e_next > o_s_next:
+                                        if t < o_s_next: w_right = 1.0
+                                        elif t <= o_e_next: w_right = 1.0 - (t - o_s_next) / (o_e_next - o_s_next)
+                                        else: w_right = 0.0
+                                    else: w_right = 1.0 if t <= o_s_next else 0.0
+                                W[k, m] = min(w_left, w_right)
+                                
+                        sum_W = np.sum(W, axis=0)
+                        for m in range(M):
+                            if sum_W[m] > 0:
+                                W[:, m] /= sum_W[m]
+                            else:
+                                t = t_merged[m]
+                                dists = [abs(t - (b[0] + b[1]) / 2.0) for b in scan_bounds]
+                                nearest_k = np.argmin(dists)
+                                W[:, m] = 0.0
+                                W[nearest_k, m] = 1.0
+
+                        tau_cols = scan_time_info[0]['scan'].A.columns[1:]
                         merged_results = {}
                         
                         for ch_name in ['A', 'B', 'AB']:
-                            f1 = interp1d(t1_abs, getattr(s1, ch_name).drop(columns='time').values, axis=0, bounds_error=False, fill_value=0)
-                            f2 = interp1d(t2_abs, getattr(s2, ch_name).drop(columns='time').values, axis=0, bounds_error=False, fill_value=0)
+                            interp_scans = []
+                            for info in scan_time_info:
+                                data_val = getattr(info['scan'], ch_name).drop(columns='time').values
+                                f_interp = interp1d(info['t_abs'], data_val, axis=0, bounds_error=False, fill_value=0)
+                                interp_scans.append(f_interp(t_merged))
                             
-                            w_broadcast = weights[:, np.newaxis]
-                            merged_data = (1 - w_broadcast) * f1(t_merged) + w_broadcast * f2(t_merged)
-                            
+                            merged_data = np.zeros_like(interp_scans[0])
+                            for k in range(N):
+                                merged_data += W[k][:, np.newaxis] * interp_scans[k]
+                                
                             df_merged = pd.DataFrame(merged_data, columns=tau_cols)
                             df_merged.insert(0, 'time', t_merged)
                             merged_results[ch_name] = df_merged
-                            
-                        # Store in session state for plotting and later saving
+
+                        # Compute NL data for each scan & merged
+                        nl_list = [info['scan'].NL.drop(columns='time').values.T for info in scan_time_info]
+                        nl_merged = (merged_results['AB'].drop(columns='time').values - merged_results['A'].drop(columns='time').values - merged_results['B'].drop(columns='time').values).T
+
                         st.session_state.merged_output = {
                             'channels': merged_results,
                             't_axis': t_merged,
-                            'weights': weights,
-                            'overlap': (t_start_overlap, t_end_overlap),
-                            's1_name': scan1_key,
-                            's2_name': scan2_key,
-                            't1_plot': t1_abs,
-                            't2_plot': t2_abs
+                            'overlaps': overlaps,
+                            'scan_info': scan_time_info,
+                            'nl_list': nl_list,
+                            'nl_merged': nl_merged,
+                            'tau_axis': tau_cols.astype(float)
                         }
                     except Exception as e: st.error(f"Merge math failed: {e}")
 
             if st.session_state.get('merged_output') is not None:
                 mo = st.session_state.merged_output
+                scan_info = mo['scan_info']
+                N_scans = len(scan_info)
+                tau_axis = mo['tau_axis']
+                
                 st.divider()
                 st.subheader("Visual Inspection (Nonlinear Channel)")
                 
-                # Create a 1x3 comparison of the NL channel
-                fig_comp = make_subplots(rows=1, cols=3, subplot_titles=[f"Scan 1: {mo['s1_name']}", f"Scan 2: {mo['s2_name']}", "Merged Extended Scan"],
-                                         shared_yaxes=True, horizontal_spacing=0.05)
+                titles = [f"Scan {i+1}: {info['name']}" for i, info in enumerate(scan_info)] + ["Merged Extended Scan"]
+                fig_comp = make_subplots(rows=1, cols=N_scans + 1, subplot_titles=titles,
+                                         shared_yaxes=True, horizontal_spacing=0.03)
                 
-                # Calculate NL for the original scans
-                nl1 = s1.NL.drop(columns='time').values.T
-                nl2 = s2.NL.drop(columns='time').values.T
-                # Calculate NL for the merged scan
-                nl_merged = (mo['channels']['AB'].drop(columns='time').values - mo['channels']['A'].drop(columns='time').values - mo['channels']['B'].drop(columns='time').values).T
-                
-                # Use global vmax if set, otherwise calculate local max
-                vmax_comp = vmax_nl_global if (vmax_nl_global is not None and vmax_nl_global > 0) else max(np.nanmax(np.abs(nl1)), np.nanmax(np.abs(nl2)), np.nanmax(np.abs(nl_merged)))
-                tau_axis = s1.NL.columns[1:].astype(float)
+                all_nl = mo['nl_list'] + [mo['nl_merged']]
+                vmax_comp = vmax_nl_global if (vmax_nl_global is not None and vmax_nl_global > 0) else max(np.nanmax(np.abs(arr)) for arr in all_nl)
 
-                fig_comp.add_trace(go.Heatmap(z=nl1, x=mo['t1_plot'], y=tau_axis, colorscale='RdBu_r', coloraxis="coloraxis"), row=1, col=1)
-                fig_comp.add_trace(go.Heatmap(z=nl2, x=mo['t2_plot'], y=tau_axis, colorscale='RdBu_r', coloraxis="coloraxis"), row=1, col=2)
-                fig_comp.add_trace(go.Heatmap(z=nl_merged, x=mo['t_axis'], y=tau_axis, colorscale='RdBu_r', coloraxis="coloraxis"), row=1, col=3)
-                
-                # Add vertical lines for overlap
-                t_low, t_high = mo['overlap']
-                for c in [1, 2, 3]:
-                    fig_comp.add_vline(x=t_low, line_dash="dash", line_color="black", row=1, col=c)
-                    fig_comp.add_vline(x=t_high, line_dash="dash", line_color="black", row=1, col=c)
+                # Check if single tau slice (1 time delay) or 2D map
+                is_single_tau = (len(tau_axis) == 1)
 
-                fig_comp.update_layout(height=400, template="plotly_white", 
+                if is_single_tau:
+                    # Render 1D Line plots
+                    for i, info in enumerate(scan_info):
+                        nl_k = mo['nl_list'][i]
+                        fig_comp.add_trace(go.Scatter(
+                            x=info['t_abs'], y=nl_k[0], mode='lines',
+                            name=f"Scan {i+1}",
+                            hovertemplate="t: %{x:.2f} ps<br>NL: %{y:.4f}<extra></extra>"
+                        ), row=1, col=i+1)
+                    
+                    fig_comp.add_trace(go.Scatter(
+                        x=mo['t_axis'], y=mo['nl_merged'][0], mode='lines',
+                        name="Merged Scan", line=dict(color='black'),
+                        hovertemplate="t: %{x:.2f} ps<br>NL: %{y:.4f}<extra></extra>"
+                    ), row=1, col=N_scans + 1)
+                else:
+                    # Render 2D Heatmaps
+                    for i, info in enumerate(scan_info):
+                        nl_k = mo['nl_list'][i]
+                        fig_comp.add_trace(go.Heatmap(
+                            z=nl_k, x=info['t_abs'], y=tau_axis,
+                            colorscale='RdBu_r', coloraxis="coloraxis",
+                            hovertemplate="t: %{x:.2f} ps<br>τ: %{y:.2f} ps<br>NL: %{z:.4f}<extra></extra>"
+                        ), row=1, col=i+1)
+                    
+                    fig_comp.add_trace(go.Heatmap(
+                        z=mo['nl_merged'], x=mo['t_axis'], y=tau_axis,
+                        colorscale='RdBu_r', coloraxis="coloraxis",
+                        hovertemplate="t: %{x:.2f} ps<br>τ: %{y:.2f} ps<br>NL: %{z:.4f}<extra></extra>"
+                    ), row=1, col=N_scans + 1)
+
+                # Add vertical lines for all overlap regions
+                for o_start, o_end in mo['overlaps']:
+                    if o_start < o_end:
+                        for c in range(1, N_scans + 2):
+                            fig_comp.add_vline(x=o_start, line_dash="dash", line_color="black", row=1, col=c)
+                            fig_comp.add_vline(x=o_end, line_dash="dash", line_color="black", row=1, col=c)
+
+                fig_comp.update_layout(height=420, template="plotly_white", 
                                        coloraxis=dict(colorscale='RdBu_r', colorbar_title="NL Amp", cmin=-vmax_comp, cmax=vmax_comp), 
                                        margin=dict(t=30, b=0))
                 fig_comp.update_xaxes(title_text="Shifted Time t (ps)")
-                fig_comp.update_yaxes(title_text="Delay τ (ps)", col=1)
+                fig_comp.update_yaxes(title_text="NL Signal (a.u.)" if is_single_tau else "Delay τ (ps)", col=1)
                 st.plotly_chart(fig_comp, width="stretch")
                 
                 st.divider()
                 st.subheader("Final Export")
-                output_name = st.text_input("Merged Output Filename", value=f"Merged_{mo['s1_name']}_{mo['s2_name']}")
+                default_export = f"Merged_{scan_info[0]['name']}_to_{scan_info[-1]['name']}".replace(".csv", "")
+                output_name = st.text_input("Merged Output Filename", value=default_export)
                 
                 if st.button("💾 Save Merged Scans", type="primary", width="stretch"):
                     with st.spinner("Saving..."):
                         try:
-                            # Use folder of first scan as default
                             save_dir = os.path.dirname(st.session_state.dataset_list[0])
                             for ch, df in mo['channels'].items():
                                 path = os.path.join(save_dir, f"{output_name}_{ch}.csv")
-                                # Try to find a header from any original file in dataset_list
                                 header = ""
                                 candidate = f"{st.session_state.dataset_list[0]}_{ch}.csv"
                                 if os.path.exists(candidate):
@@ -710,7 +830,6 @@ with tab_merging:
                                 data_to_write = df.drop(columns='time').values.T
                                 num_cols = data_to_write.shape[1]
                                 
-                                # Update header metadata
                                 if header:
                                     parts = header.split(',')
                                     new_parts = []
@@ -726,7 +845,6 @@ with tab_merging:
                                             new_parts.append(p)
                                     header = ",".join(new_parts)
                                     
-                                    # Pad header with commas to match data columns
                                     current_commas = header.count(',')
                                     needed_commas = num_cols - 1
                                     if needed_commas > current_commas:

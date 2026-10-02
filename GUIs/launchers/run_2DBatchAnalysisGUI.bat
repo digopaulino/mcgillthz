@@ -20,13 +20,13 @@ echo Activating %ENV_NAME%...
 call conda activate %ENV_NAME%
 
 echo Starting GUI...
-streamlit run 2DBatchAnalysisGUI.py
+python QtGUIs/BatchAnalysisGUI.py
 
 :: Check if it failed to launch or crashed
 if %ERRORLEVEL% NEQ 0 (
     echo.
     echo =======================================================================
-    echo X ERROR: Streamlit crashed or the environment wasn't found.
+    echo X ERROR: Python crashed or the environment wasn't found.
     echo =======================================================================
     echo Please right-click this .bat file, click "Edit", and ensure 
     echo CONDA_BASE_PATH is pointing to your actual Anaconda installation.
@@ -37,5 +37,5 @@ if %ERRORLEVEL% NEQ 0 (
 
 :: Catch-all pause for when the server is stopped normally
 echo.
-echo Streamlit server stopped gracefully.
+echo GUI stopped gracefully.
 pause

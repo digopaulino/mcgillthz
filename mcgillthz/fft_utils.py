@@ -106,7 +106,10 @@ def do_fft(data, window='hann', min_time=-np.inf, max_time=np.inf, pad_power2=1,
 
     fft_amp = np.abs(fft_result)
 
-    fft_phase = -np.angle(fft_result)  # We unwrap and add the time delayed phase later. See Jepsen https://doi.org/10.1063/1.5047659 for details
+    # We unwrap and add the time delayed phase later. See Jepsen https://doi.org/10.1063/1.5047659 for details
+    # - sign is used because scipy uses 
+    fft_phase = -np.angle(fft_result)  
+
     
 
     return np.array([fft_freq, fft_amp, fft_phase])
