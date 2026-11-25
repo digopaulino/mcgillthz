@@ -1,4 +1,6 @@
-__pycache__/*
+# Python cache files, in any folder
+__pycache__/
+*.py[cod]
 
 # Ignore Mac OS X files
 .DS_Store
