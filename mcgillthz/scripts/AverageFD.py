@@ -68,15 +68,18 @@ def get_n_averages(filename):
     return int(avgs)
 
 
-def complex_std(a, x_values=None, ddof=1, axis=None):
+def complex_std(a, x_values=None, ddof=1, axis=None, standard_error=False):
     """
-    Calculates the standard error for the real and imaginary parts of an array of complex values.
-    If subt_phase_offs is True, it subtracts the 2pi offset before calculating.
+    Calculates the standard deviation of the amplitude and phase of an array of complex spectra (n_scans x n_freq),
+    along the scan axis. The phase of each scan is unwrapped along frequency.
+    If subt_phase_offs is True, it subtracts the 2pi offset of each scan before calculating.
+    If standard_error is True, both are divided by sqrt(N), giving the standard errors.
+    Returned as std_amp * exp(-1j * std_angle).
     """
     global subt_phase_offs, subt_phase_freqs
 
     amp = np.abs(a)
-    angle = np.unwrap(np.angle(a), axis=axis)
+    angle = np.unwrap(np.angle(a), axis=-1)     # Unwrap along frequency, not across scans
 
     if subt_phase_offs and (x_values is not None):
         mask = (x_values > subt_phase_freqs[0]) & (x_values < subt_phase_freqs[1])
@@ -87,6 +90,10 @@ def complex_std(a, x_values=None, ddof=1, axis=None):
 
     std_amp = np.std(amp, ddof=ddof, axis=axis)
     std_angle = np.std(angle, ddof=ddof, axis=axis)
+
+    if standard_error:      # Dividing the complex result by sqrt(N) would only scale the amplitude error
+        n = a.shape[axis] if axis is not None else a.size
+        std_amp, std_angle = std_amp / np.sqrt(n), std_angle / np.sqrt(n)
 
     return std_amp * np.exp(-1j*std_angle)
 
@@ -233,12 +240,12 @@ def averagefd_returnfd(raw_list):
     pad_list = [center_and_pad(d) for d in data_list]
     fft_list = np.array([ fourier_transform(data_list[0][0], d[0], d[1], window=d[2]) for d in pad_list])
 
-    fft_freq = fft_list[0][0]                       # Calculate amplitude and angle before doing the statistics
+    fft_freq = np.real(fft_list[0][0])              # Calculate amplitude and angle before doing the statistics
     fft_a_avg = np.mean(fft_list[:,1], axis=0)
     fft_b_avg = np.mean(fft_list[:,2], axis=0)
 
-    fft_a_std = complex_std(fft_list[:,1], axis=0, ddof=1, x_values=fft_freq) / np.sqrt(len(fft_list))      # Standard error, instead of standard deviation
-    fft_b_std = complex_std(fft_list[:,2], axis=0, ddof=1, x_values=fft_freq) / np.sqrt(len(fft_list))
+    fft_a_std = complex_std(fft_list[:,1], axis=0, ddof=1, x_values=fft_freq, standard_error=True)      # Standard error, instead of standard deviation
+    fft_b_std = complex_std(fft_list[:,2], axis=0, ddof=1, x_values=fft_freq, standard_error=True)
 
     return fft_freq, fft_a_avg, fft_b_avg, fft_a_std, fft_b_std
 

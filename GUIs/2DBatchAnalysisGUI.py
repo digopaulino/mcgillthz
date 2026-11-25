@@ -165,6 +165,43 @@ def plotly_2d_fft_simple(ft_data, freq_t, freq_tau, title, vmin=0, vmax=None, x_
     return fig
 
 # --- RENDERING FUNCTIONS ---
+def leak_coef_record(params, taus, tau_min, tau_max, method):
+    """Channel-A leak coefficient at the centre tau_c of the fit window, plus its slope dC/dτ."""
+    taus = np.asarray(taus, dtype=float)
+    in_win = taus[(taus > tau_min) & (taus < tau_max)]
+    tau_c = float(in_win.mean()) if in_win.size else 0.5 * (tau_min + tau_max)
+    C = params[0] * np.exp(1j * params[1])
+    dC = params[2] * np.exp(1j * params[3]) if len(params) > 2 else None
+    C_c = C + (dC * tau_c if dC is not None else 0.0)
+    return {'method': method, 'tau_c': tau_c, 'C_amp': float(np.abs(C_c)), 'C_phase': float(np.angle(C_c)),
+            'dC_amp': float(np.abs(dC)) if dC is not None else np.nan,
+            'dC_phase': float(np.angle(dC)) if dC is not None else np.nan}
+
+def leak_coef_table(keys, scans, labels):
+    """One row per scan that recorded a channel-A leak coefficient; phases unwrapped along the scan order."""
+    rows = [dict(Scan=lab, **scans[k].leak_A_coef) for k, lab in zip(keys, labels) if getattr(scans[k], 'leak_A_coef', None)]
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df['C_phase'] = np.unwrap(df['C_phase'].values)
+        ok = df['dC_phase'].notna().values
+        if ok.any():
+            df.loc[ok, 'dC_phase'] = np.unwrap(df.loc[ok, 'dC_phase'].values)
+    return df
+
+def plotly_leak_coef_trend(df, x, x_title):
+    methods = ", ".join(sorted(df['method'].unique()))
+    rel = " (relative to averaged profile)" if "Average" in methods else " (relative to A)"
+    fig = make_subplots(rows=2, cols=2, shared_xaxes=True,
+                        subplot_titles=("|C(τ_c)|" + rel, "arg C(τ_c) (rad)", "|dC/dτ| (per ps)", "arg dC/dτ (rad)"))
+    for (r, c), col in zip([(1, 1), (1, 2), (2, 1), (2, 2)], ['C_amp', 'C_phase', 'dC_amp', 'dC_phase']):
+        fig.add_trace(go.Scatter(x=x, y=df[col], mode='lines+markers', name=col, text=df['Scan'],
+                                 hovertemplate="%{text}<br>%{y:.4e}<extra></extra>"), row=r, col=c)
+    for c in (1, 2):
+        fig.update_xaxes(title_text=x_title, row=2, col=c)
+    fig.update_layout(title=f"Channel A leak coefficient per scan ({methods}); C at the fit-window centre τ_c",
+                      height=550, template="plotly_white", showlegend=False, margin=dict(l=0, r=0, t=70, b=0))
+    return fig
+
 def plotly_2x2_grid(scan, title, vmin_linear=None, vmax_linear=None, vmin_nl=None, vmax_nl=None):
     fig = make_subplots(rows=2, cols=2, subplot_titles=['AB', 'Nonlinear', 'A', 'B'], 
                         shared_xaxes=True, shared_yaxes=True, vertical_spacing=0.1)
@@ -442,10 +479,21 @@ with tab1:
                     def do_sub_A(input_bg):
                         taumin, taumax = cfg.get('leak_tau_min', 0.0), cfg.get('leak_tau_max', 5.0)
                         tmin, tmax = cfg.get('leak_t_min', -7.0), cfg.get('leak_t_max', -1.0)
+                        taus_scan = input_bg.columns[1:].astype(float)
                         if cfg.get('leak_method', 'Fit') == 'Average':
-                            return subtract_leak_NL(input_bg, taumin, taumax, tmin, tmax, tau_step=scan.tau_step)
+                            res, params = subtract_leak_NL(input_bg, taumin, taumax, tmin, tmax, tau_step=scan.tau_step,
+                                                           subpixel=bool(cfg.get('leak_avg_subpixel', True)),
+                                                           taper=cfg.get('leak_avg_taper', 'envelope'), A_df=scan.A,
+                                                           env_threshold=float(cfg.get('leak_avg_env_thr', 0.1)),
+                                                           tau_linear=bool(cfg.get('leak_tau_linear', False)),
+                                                           return_params=True)
+                            if params is not None:
+                                scan.leak_A_coef = leak_coef_record(params, taus_scan, taumin, taumax, 'Average')
+                            return res
                         else:
-                            res, _ = fit_leak_NL(input_bg, scan.A, taumin, taumax, tmin, tmax, tau_step=scan.tau_step)
+                            res, params = fit_leak_NL(input_bg, scan.A, taumin, taumax, tmin, tmax, tau_step=scan.tau_step,
+                                                      tau_linear=bool(cfg.get('leak_tau_linear', False)))
+                            scan.leak_A_coef = leak_coef_record(params, taus_scan, taumin, taumax, 'Fit')
                             return res
                     
                     def do_sub_B(input_bg):
@@ -563,6 +611,15 @@ with tab1:
         scan_to_plot = st.session_state.batch_scans[selected_key]
         fig = plotly_2x2_grid(scan_to_plot, title=f"Raw Data: {selected_label}", vmin_linear=vmin_lin, vmax_linear=vmax_lin, vmin_nl=vmin_nl, vmax_nl=vmax_nl)
         st.plotly_chart(fig, width="stretch")
+
+        leak_keys = list(st.session_state.sorted_batch_keys)
+        leak_df = leak_coef_table(leak_keys, st.session_state.batch_scans, [f"{st.session_state.param_name}: {k}" for k in st.session_state.sorted_batch_keys])
+        if not leak_df.empty:
+            st.subheader("Channel A leak coefficient vs scan")
+            leak_keys_x = [k for k in leak_keys if getattr(st.session_state.batch_scans[k], 'leak_A_coef', None)]
+            st.plotly_chart(plotly_leak_coef_trend(leak_df, leak_keys_x, st.session_state.param_name), width="stretch", key="tab1_leak_coef_trend")
+            st.dataframe(leak_df, width="stretch", hide_index=True)
+            st.download_button("💾 Save leak coefficients as CSV", leak_df.to_csv(index=False), "leak_A_coefficients.csv", "text/csv", key="tab1_leak_coef_csv")
 
 # ==========================================
 # TAB 2: Individual Scan Viewer

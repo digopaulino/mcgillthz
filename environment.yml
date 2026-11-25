@@ -1,0 +1,40 @@
+# Conda environment for the mcgillthz package, its GUIs and tutorials.
+#
+# Normally you don't need to touch this file: just double-click
+#   install_thz_env.command  (macOS)   or   install_thz_env.bat  (Windows)
+# in this folder. To do it by hand instead:
+#   conda env create -f environment.yml          (first time)
+#   conda env update -n thz -f environment.yml   (add missing packages later)
+#
+# Conda only installs Python itself; everything else comes from pip. This keeps
+# the installation fast on any conda version (conda's old "classic" solver can
+# take an hour to solve a full scientific environment).
+#
+# If you add a package here, also add its import name to
+# GUI-launchers/_check_env.py so the installer can detect when it is missing.
+name: thz
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - pip
+  - tk               # tkinter, used for the GUIs' file dialogs
+  - pip:
+    # Core numerics and plotting
+    - numpy
+    - scipy
+    - pandas
+    - matplotlib
+    - tqdm
+    - PyWavelets
+    # GUIs
+    - streamlit
+    - plotly
+    - kaleido        # Plotly figure export (PDF reports)
+    - fpdf2          # PDF reports (imported as "fpdf")
+    # Jupyter tutorials and interactive plots
+    - jupyterlab
+    - ipykernel
+    - ipywidgets
+    - ipympl

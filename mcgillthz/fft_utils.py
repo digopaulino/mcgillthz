@@ -83,14 +83,19 @@ def do_fft(data, window='hann', min_time=-np.inf, max_time=np.inf, pad_power2=1,
     dt = abs(t[1] - t[0])
     
     w = get_asym_window(window, len(E)) #* np.sin(np.pi * np.range(N)/2)
+
+    if pad_power2 == 0:
+        E_pad = E
+        w = w 
+        N = len(E_pad)
+    else:
+        if 2**pad_power2 < len(E):
+            pad_power2 = int(np.log2(len(E))) + 1
     
-    if 2**pad_power2 < len(E):
-        pad_power2 = int(np.log2(len(E))) + 1
-    
-    # Pads
-    E_pad = pad_to_power2(E, power_of_2=pad_power2)
-    w = pad_to_power2(w, power_of_2=pad_power2)
-    N = len(E_pad)
+        # Pads
+        E_pad = pad_to_power2(E, power_of_2=pad_power2)
+        w = pad_to_power2(w, power_of_2=pad_power2)
+        N = len(E_pad)
 
 
     if inverse:

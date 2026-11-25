@@ -1,0 +1,35 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "trts-gui",
+      "runtimeExecutable": "/Users/rodrigo/anaconda3/envs/PHYS/bin/python",
+      "runtimeArgs": [
+        "-m",
+        "streamlit",
+        "run",
+        "GUIs/TRTSAnalysisGUI.py",
+        "--server.port",
+        "8517",
+        "--server.headless",
+        "true"
+      ],
+      "port": 8517
+    },
+    {
+      "name": "tds-gui",
+      "runtimeExecutable": "/Users/rodrigo/anaconda3/envs/PHYS/bin/python",
+      "runtimeArgs": [
+        "-m",
+        "streamlit",
+        "run",
+        "GUIs/TDSAnalysisGUI.py",
+        "--server.port",
+        "8518",
+        "--server.headless",
+        "true"
+      ],
+      "port": 8518
+    }
+  ]
+}

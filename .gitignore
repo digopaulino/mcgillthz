@@ -2,3 +2,6 @@ __pycache__/*
 
 # Ignore Mac OS X files
 .DS_Store
+mcgillthz/.DS_Store/*
+tutorials/.DS_Store/*
+GEMINI.md

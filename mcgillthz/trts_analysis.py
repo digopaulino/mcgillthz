@@ -1,4 +1,8 @@
+import os
+import re
+from datetime import datetime
 import numpy as np      # type: ignore
+from scipy.fft import rfft, rfftfreq        # type: ignore
 from scipy.optimize import minimize         # type: ignore
 from scipy.interpolate import PchipInterpolator  # type: ignore
 from tqdm import tqdm           # type: ignore
@@ -108,7 +112,7 @@ def sig_tinkham_all(Amps, Phases, d, n, reflection=False, Amps_err=None, Phases_
             R = exp_amp * np.exp(1j*exp_phase)
             dsig = (1 - n**2) * (1-R) / (Z0 * d * ( (1+R) + n*(1-R) ))
         else:
-            dsig = n/(Z0*d) * (1/(exp_amp*np.exp(1J*exp_phase)) - 1)
+            dsig = (1 + n)/(Z0*d) * (1/(exp_amp*np.exp(1J*exp_phase)) - 1)     # Same as sig_tinkham()
         
         dsig_df.insert(i, time, dsig, True)
 
@@ -121,24 +125,7 @@ def sig_tinkham_all(Amps, Phases, d, n, reflection=False, Amps_err=None, Phases_
             phase = Phases[time]
             amp_err = Amps_err[time]
             phase_err = Phases_err[time]
-            sig1 = np.real(dsig_df[time])
-            sig2 = np.imag(dsig_df[time])
-            
-            if reflection:  
-                F = 1 + 2*np.real(n) + n**2 + 2*amp*(np.cos(phase)*(1 - n**2) + 2*np.sin(phase)*np.imag(n)) + amp**2 * (1 - 2*np.real(n) + n**2)
-                dFdR = 2*(np.cos(phase)*(1 - n**2) + 2*np.sin(phase)*np.imag(n)) + 2*amp*(1 - 2*np.real(n) + n**2)
-                dFdphase = 2*np.cos(phase)*np.imag(n) - 2*amp*np.sin(phase)*(1-n**2)
-
-                sig1_err_sqr = ((1-n**2)/(Z0*d) * -2 *(amp*(1 - np.conj(n)) + np.conj(n)*np.cos(phase)  )/F - sig1*dFdR/F)**2 * amp_err**2 + \
-                                    ((1-n**2)/(Z0*d) * 2*np.conj(n)*amp*np.sin(phase)/F  - sig1 * dFdphase/F   )**2 * phase_err**2
-
-                sig2_err_sqr = ((1-n**2)/(Z0*d) * -2 *np.sin(phase)/F - sig2*dFdR/F)**2 * amp_err**2 + \
-                                    ((1-n**2)/(Z0*d) * -2*amp*np.cos(phase)/F  - sig2 * dFdphase/F   )**2 * phase_err**2
-
-                sig_err = np.sqrt(sig1_err_sqr) + 1J*np.sqrt(sig2_err_sqr)
-
-            else:
-                raise ValueError('Error propagation in transmission not implemented.')   
+            sig_err = sig_tinkham_err(amp, phase, d, n, reflection, amp_err, phase_err)
 
             dsig_err_df.insert(i, time, sig_err, True)
         
@@ -171,7 +158,7 @@ def minimize_err_at_freq_trts(dsig, freq, T_function, sig0, T_pars, exp_amp, exp
                              the value of the objective function at that point, and success/failure status.
     """
     err_func_simp = lambda x: error_function(x[0] + 1j*x[1], freq, T_function, [sig0, *T_pars], exp_amp, exp_phase)
-    result = minimize(err_func_simp, [np.real(dsig), np.imag(dsig)], method=method, bounds=((-np.real(sig0) - bound_offset,np.infty), (-np.infty, np.infty)))
+    result = minimize(err_func_simp, [np.real(dsig), np.imag(dsig)], method=method, bounds=((-np.real(sig0) - bound_offset, np.inf), (-np.inf, np.inf)))
 
     return result
 
@@ -220,7 +207,7 @@ def minimize_err_trts(dsig0, freqs, T_function, sig0s, T_pars, exp_amp, exp_phas
         amps = amp_interp(freqs)
         phases = phase_interp(freqs)
         for j in range(len(freqs)):       
-            result = minimize_err_at_freq_trts(sig_tinkham(amps[j], phases[j], d_tink, nsub_tink), freqs[j], T_function, sig0s[j], T_pars, amps[j], phases[j], method=method, bound_offset=bound_offset)
+            result = minimize_err_at_freq_trts(sig_tinkham(np.array([freqs[j], amps[j], phases[j]]), d_tink, nsub_tink), freqs[j], T_function, sig0s[j], T_pars, amps[j], phases[j], method=method, bound_offset=bound_offset)
             dsigs[j] = result.x[0] + 1J*result.x[1]
 
             T_amps[j], T_phases[j] = T_function(dsigs[j], freqs[j], sig0s[j], *T_pars)
@@ -233,7 +220,7 @@ def minimize_err_trts(dsig0, freqs, T_function, sig0s, T_pars, exp_amp, exp_phas
         amps = amp_interp(freqs)
         phases = phase_interp(freqs)
         for j in range(len(freqs)):       
-            result = minimize_err_at_freq_trts(sig_tinkham(amps[j], phases[j], d_tink, nsub_tink, reflection=True), freqs[j], T_function, sig0s[j], T_pars, amps[j], phases[j], method=method, bound_offset=bound_offset)
+            result = minimize_err_at_freq_trts(sig_tinkham(np.array([freqs[j], amps[j], phases[j]]), d_tink, nsub_tink, reflection=True), freqs[j], T_function, sig0s[j], T_pars, amps[j], phases[j], method=method, bound_offset=bound_offset)
             dsigs[j] = result.x[0] + 1J*result.x[1]
 
             T_amps[j], T_phases[j] = T_function(dsigs[j], freqs[j], sig0s[j], *T_pars)
@@ -262,7 +249,7 @@ def minimize_err_trts(dsig0, freqs, T_function, sig0s, T_pars, exp_amp, exp_phas
         if not result.success:
             if txt: print('Initial guess was too off. Trying with Tinkham approximation as initial guess.')
 
-            dsig0 = sig_tinkham(amp0, phase0, d_tink, nsub_tink)
+            dsig0 = sig_tinkham(np.array([freq0, amp0, phase0]), d_tink, nsub_tink)
 
             result = minimize_err_at_freq_trts(dsig0, freq0, T_function, sig0, T_pars, amp0, phase0, method=method, bound_offset=bound_offset)
 
@@ -342,3 +329,495 @@ def minimize_err_trts_all(T_amps, T_phases, freqs, T_function, sig0, T_pars, met
 
 
 
+
+
+
+# =====================================================================================
+# Raw TRTS data import. Parametrised version of scripts/AverageFD.py, so that it can be
+# called from scripts and GUIs without editing global variables.
+# =====================================================================================
+
+def parse_trts_header(filename):
+    """
+    Reads the header (first line) of a TRTS '* Average.*' file.
+
+    Parameters:
+    filename (str): Path to the average file.
+
+    Returns:
+    dict: 'header' (full line), 'pump_time' (ps, NaN if absent), 'n_averages' (int or None),
+          'sensitivity', a dict {1: V, 2: V} with the lock-in sensitivities in volts (None if absent, e.g. from
+          'Lock-In 1: 100 mV/nA, 100 ms'), and 'fields', a dict with every 'key: value' pair in the header.
+    """
+    with open(filename) as open_file:
+        line = open_file.readline().strip()
+
+    meta = {'header': line, 'fields': {}}
+    m = re.search(r'Pump Probe Time:\s*([-+\d.eE]+)\s*ps', line)
+    meta['pump_time'] = float(m.group(1)) if m else np.nan
+    m = re.search(r'Averages:\s*(\d+)', line)
+    meta['n_averages'] = int(m.group(1)) if m else None
+
+    prefixes = {'': 1.0, 'm': 1e-3, 'u': 1e-6, 'µ': 1e-6, 'μ': 1e-6, 'n': 1e-9}
+    meta['sensitivity'] = {}
+    for ch in (1, 2):
+        m = re.search(rf'Lock-In\s*{ch}\s*:\s*([\d.eE+-]+)\s*([numuµμ]?)V', line)
+        meta['sensitivity'][ch] = float(m.group(1)) * prefixes[m.group(2)] if m else None
+
+    for part in line.split(' - ')[1:]:
+        if ':' in part:
+            key, value = part.split(':', 1)
+            meta['fields'][key.strip()] = value.strip()
+
+    return meta
+
+
+def get_trts_average_list(folder, posfix='.d25', marker='Average'):
+    """
+    Finds the average files of a TRTS measurement, one per pump-probe delay, named like
+    'PREFIX HHMM Average.d25' (e.g. 'UBB Jan13 1900 Average.d25').
+
+    Parameters:
+    folder (str): Folder with the data files.
+    posfix (str): Extension of the data files.
+    marker (str): Word that identifies the average files.
+
+    Returns:
+    list of dict: One entry per file, sorted by acquisition date/time, with keys 'file', 'path',
+                  'prefix' (e.g. 'UBB Jan13 ') and 'time' (e.g. '1900').
+    """
+    pattern = re.compile(r'^(?P<prefix>.*\D)(?P<time>\d{3,4})\s*' + re.escape(marker) + re.escape(posfix) + r'$')
+
+    entries = []
+    for f in os.listdir(folder):
+        m = pattern.match(f)
+        if m and os.path.isfile(os.path.join(folder, f)):
+            entries.append({'file': f, 'path': os.path.join(folder, f), 'prefix': m.group('prefix'), 'time': m.group('time')})
+
+    def sort_key(e):
+        # Same convention as AverageFD: date in the last word of the prefix, followed by HHMM
+        try:
+            return (0, datetime.strptime(e['prefix'].split()[-1] + e['time'], '%b%d%H%M'), e['file'])
+        except (ValueError, IndexError):
+            return (1, datetime.min, e['file'])
+
+    return sorted(entries, key=sort_key)
+
+
+def find_trts_scan_files(folder, prefix, time, posfix='.d25', n_averages=1, max_search=100, stop_time=None):
+    """
+    Finds the individual scans that belong to one average file. Scans are named 'PREFIX HHMM.posfix', with
+    HHMM starting at the time of the average file and increasing.
+
+    Parameters:
+    folder (str): Folder with the data files.
+    prefix (str): File prefix (e.g. 'UBB Jan13 ').
+    time (str): Time stamp of the average file (e.g. '1900').
+    posfix (str): Extension of the data files.
+    n_averages (int): Number of scans to look for.
+    max_search (int): Maximum number of time stamps tried after 'time'.
+    stop_time (int or None): Time stamp at which the search stops (excluded). Used so that the scans of
+                             the next delay are not taken.
+
+    Returns:
+    list of str: Names of the scan files found (at most n_averages).
+    """
+    width = len(time)
+    files = []
+    i = 0
+    while len(files) < n_averages and i <= max_search:
+        t = int(time) + i
+        if (stop_time is not None) and (t >= stop_time):
+            break
+        name = f"{prefix}{t:0{width}d}{posfix}"
+        if os.path.exists(os.path.join(folder, name)):
+            files.append(name)
+        i += 1
+
+    return files
+
+
+def _combine_channels(E1, E2, ref_sign):
+    """Returns (E_ref, E_pump) from the two lock-in channels, following AverageFD."""
+    if ref_sign == '-':
+        return E1 - E2, E1 + E2
+    elif ref_sign == '+':
+        return E1 + E2, E1 - E2
+    elif ref_sign in ('0', ''):
+        return E1, E2
+    raise ValueError("Invalid ref_sign. Use '-', '+' or '0'.")
+
+
+def _complex_mean_err(spectra, freq, subt_phase_offs=True, subt_phase_freqs=(1.5, 3), phase_err_method='unwrap'):
+    """
+    Averages complex spectra (n_scans x n_freq) and returns the mean and the standard errors of amplitude and phase.
+    phase_err_method='unwrap': each scan's phase is unwrapped along frequency and, if subt_phase_offs, its 2pi offset
+    is removed by a linear fit in subt_phase_freqs. phase_err_method='phasor': the phase error is calculated from the
+    deviation of each scan from the mean phasor, angle(F_i / <F>), which needs no unwrapping.
+    """
+    n = len(spectra)
+    mean = np.mean(spectra, axis=0)
+    if n < 2:
+        return mean, np.zeros(len(freq)), np.zeros(len(freq))
+
+    amp = np.abs(spectra)
+    amp_err = np.std(amp, ddof=1, axis=0) / np.sqrt(n)
+    if phase_err_method == 'phasor':
+        with np.errstate(divide='ignore', invalid='ignore'):
+            dev = np.angle(spectra / mean[np.newaxis, :])
+        return mean, amp_err, np.nan_to_num(np.std(dev, ddof=1, axis=0)) / np.sqrt(n)
+
+    angle = np.unwrap(np.angle(spectra), axis=1)
+    if subt_phase_offs:
+        mask = (freq > subt_phase_freqs[0]) & (freq < subt_phase_freqs[1])
+        if np.sum(mask) >= 2:
+            for i in range(n):
+                _, b = np.polyfit(freq[mask], angle[i][mask], 1)
+                angle[i] = angle[i] - 2 * np.pi * round(b / (2 * np.pi))
+
+    phase_err = np.std(angle, ddof=1, axis=0) / np.sqrt(n)
+    return mean, amp_err, phase_err
+
+
+def average_trts_scans(raw_list, max_t_bg=0.3, multiply_ch1=1.0, multiply_ch2=1.0, ref_sign='-', window=('tukey', 0.6),
+                       pad_power2=1, subt_phase_offs=True, subt_phase_freqs=(1.5, 3), channels=(1, 2), phase_err_method='unwrap',
+                       max_time=None):
+    """
+    Processes and averages the scans of one pump-probe delay, as in AverageFD: background subtraction, scaling of the
+    lock-in channels, calculation of E_ref and E_pump, clipping of the time window, and averaging both in the time and
+    Fourier domains.
+
+    Parameters:
+    raw_list (list of ndarray): Raw scans, each as loaded by np.genfromtxt(file).transpose().
+    max_t_bg (float): Signal before this time (ps) is averaged and subtracted as background.
+    max_time (float or None): If given (> 0), the scans are clipped to 0 <= t <= max_time (ps) after the background
+                              subtraction, before the FFT and the averages. None or 0 keeps the full time window.
+    multiply_ch1, multiply_ch2 (float or list): Multiplicative factors of each lock-in channel. Either one value, or one
+                                                value per scan (e.g. when the lock-in sensitivity changed between scans).
+    ref_sign (str): '-' gives E_ref = E1 - E2 and E_pump = E1 + E2; '+' the opposite; '0' gives E_ref = E1, E_pump = E2.
+    window (str or tuple): Window applied before the FFT. scipy.get_window() names, or 'hann-sin', 'hann-log'.
+    pad_power2 (int): Power of 2 to zero-pad the data to before the FFT. 1 pads to the next power of 2. 0 does not pad.
+    subt_phase_offs (bool): If True, removes 2pi offsets of each scan's phase before calculating the phase error.
+    subt_phase_freqs (list): Frequency range (THz) of the linear fit used to find the 2pi offsets.
+    phase_err_method (str): 'unwrap' (as AverageFD, with the 2pi offset subtraction above) or 'phasor' (deviation of each
+                            scan from the mean phasor, which needs no unwrapping).
+    channels (tuple): Columns of the raw files that hold lock-in channels 1 and 2.
+
+    Returns:
+    dict: 'time' and 'freq' axes; 'td' with (average, standard error) of 'E1', 'E2', 'ERef', 'EPump';
+          'fd' with (complex average, amplitude error, phase error) of the same signals; 'scans', an array
+          (n_scans x 5 x n_time) with time, E1, E2, E_ref and E_pump of each processed scan; 'raw_mean', the mean of
+          all raw columns without any processing.
+    """
+    c1, c2 = channels
+    m1 = np.broadcast_to(np.asarray(multiply_ch1, dtype=float), (len(raw_list),))
+    m2 = np.broadcast_to(np.asarray(multiply_ch2, dtype=float), (len(raw_list),))
+    scans = []
+    for raw, f1, f2 in zip(raw_list, m1, m2):
+        d = back_sub(np.array([raw[0], raw[c1], raw[c2]]), max_t_bg, channel2=True)
+        E1, E2 = d[1] * f1, d[2] * f2
+        ERef, EPump = _combine_channels(E1, E2, ref_sign)
+        scans.append(np.array([d[0], E1, E2, ERef, EPump]))
+    scans = np.array(scans)
+    if max_time is not None and max_time > 0:
+        keep = (scans[0][0] >= 0) & (scans[0][0] <= max_time)
+        if keep.sum() < 2:
+            raise ValueError(f"Maximum time {max_time} ps leaves fewer than 2 time points.")
+        scans = scans[:, :, keep]
+    time = scans[0][0]
+    names = ['E1', 'E2', 'ERef', 'EPump']
+
+    # Time domain: average and standard error
+    td = {}
+    with np.errstate(divide='ignore', invalid='ignore'):
+        for a, b in [('E1', 'E2'), ('ERef', 'EPump')]:
+            avg = avg_err_files([np.array([s[0], s[1 + names.index(a)], s[1 + names.index(b)]]) for s in scans], channel2=True)
+            td[a] = (avg[1], np.nan_to_num(avg[3]))
+            td[b] = (avg[2], np.nan_to_num(avg[4]))
+
+    # Fourier domain: window, pad, FFT of each scan, then average
+    N = len(time)
+    dt = abs(time[1] - time[0])
+    w = get_asym_window(window, N)
+    if pad_power2 == 0:
+        n_fft = N
+    else:
+        if 2**pad_power2 < N:
+            pad_power2 = int(np.log2(N)) + 1
+        n_fft = 2**pad_power2
+        w = pad_to_power2(w, pad_power2)
+    freq = rfftfreq(n_fft, dt)
+
+    fd = {}
+    for k, name in enumerate(names):
+        padded = [s[1 + k] if n_fft == N else pad_to_power2(s[1 + k], pad_power2) for s in scans]
+        spectra = np.array([rfft(p * w) for p in padded])
+        fd[name] = _complex_mean_err(spectra, freq, subt_phase_offs, subt_phase_freqs, phase_err_method)
+
+    return {'time': time, 'freq': freq, 'td': td, 'fd': fd, 'scans': scans, 'raw_mean': np.mean(np.array(raw_list), axis=0)}
+
+
+def lockin_scale_factors(meta, full_scale=10.0):
+    """
+    Factors that convert the saved lock-in outputs into volts, from the sensitivities in the header of an average file.
+    The lock-in output is assumed to give `full_scale` (10 V) at full sensitivity, so factor = sensitivity / full_scale
+    (a 100 mV sensitivity gives 1/100). Channels without a sensitivity in the header get None.
+
+    Parameters:
+    meta (dict): Output of parse_trts_header().
+    full_scale (float): Lock-in output at full scale, in the units saved in the files.
+
+    Returns:
+    tuple: (factor channel 1, factor channel 2).
+    """
+    sens = meta.get('sensitivity', {})
+    return tuple(sens.get(ch) / full_scale if sens.get(ch) is not None else None for ch in (1, 2))
+
+
+def import_trts_rawdata(folder, posfix='.d25', marker='Average', n_averages=None, max_search=100, stop_at_next=True,
+                        multiply_ch1=None, multiply_ch2=None, lockin_full_scale=10.0, first_delay=None, progress_callback=None,
+                        **avg_kwargs):
+    """
+    Imports a TRTS measurement taken as one average file per pump-probe delay plus its individual scans, and averages
+    each delay with average_trts_scans(). Repeated delays are averaged together. Results are sorted by pump-probe delay.
+
+    Parameters:
+    folder (str): Folder with the data files.
+    posfix (str): Extension of the data files.
+    marker (str): Word that identifies the average files.
+    n_averages (int or None): Number of scans per delay. If None, read from the 'Averages:' entry of each header.
+    max_search (int): Maximum number of time stamps tried when looking for scans.
+    stop_at_next (bool): If True, the search for scans stops at the time stamp of the next average file.
+    multiply_ch1, multiply_ch2 (float or None): Multiplicative factors of the lock-in channels. If None (default), they are
+                  found for each average file from the lock-in sensitivities in its header (see lockin_scale_factors),
+                  so the fields are in volts.
+    lockin_full_scale (float): Lock-in output at full scale, used to convert the sensitivities into factors.
+    first_delay (float or None): Pump-probe delay (ps) assigned to the first data file (first average file in acquisition
+                  order). All delays are shifted by the same amount, delay = header delay + (first_delay - header delay
+                  of the first file). If None, the delays in the headers are used as they are.
+    progress_callback (callable or None): Called as progress_callback(i, n_total, filename) during import.
+    **avg_kwargs: Passed to average_trts_scans() (max_t_bg, max_time, ref_sign, window, pad_power2, subt_phase_offs,
+                  subt_phase_freqs, channels, phase_err_method).
+
+    Returns:
+    dict with:
+        'delays' (ndarray), 'columns' (list of str, column names used for the delays),
+        'delay_offset' (float, shift applied to the header delays), 'first_file' and 'first_file_header_delay',
+        'td' / 'td_err': dicts of DataFrames ('E1', 'E2', 'ERef', 'EPump') with 'time' as first column,
+        'fd': dict of complex DataFrames with 'freq' as first column,
+        'fd_amp_err' / 'fd_phase_err': dicts of DataFrames with the standard errors in the Fourier domain,
+        'scans': dict column -> array (n_scans x 5 x n_time) of processed individual scans,
+        'raw_mean': dict column -> array (n_columns x n_time), mean of the raw files without processing,
+        'files': list of dicts describing the files used for each delay,
+        'warnings': list of str.
+    """
+    entries = get_trts_average_list(folder, posfix=posfix, marker=marker)
+    if not entries:
+        raise FileNotFoundError(f"No files matching '* {marker}{posfix}' found in {folder}")
+
+    warnings_list = []
+
+    # Shift of all delays, so that the first data file has the delay 'first_delay'
+    delay_offset = 0.0
+    first_meta = parse_trts_header(entries[0]['path'])
+    if first_delay is not None:
+        if np.isnan(first_meta['pump_time']):
+            warnings_list.append(f"{entries[0]['file']}: no 'Pump Probe Time' in header, delays not shifted.")
+        else:
+            delay_offset = float(first_delay) - first_meta['pump_time']
+    groups = {}         # delay -> {'raw': [...], 'files': [...]}
+    for idx, e in enumerate(entries):
+        if progress_callback is not None:
+            progress_callback(idx, len(entries), e['file'])
+
+        meta = parse_trts_header(e['path'])
+        n_avg = n_averages if n_averages else (meta['n_averages'] or 1)
+
+        stop_time = None
+        if stop_at_next:
+            later = [int(o['time']) for o in entries if o['prefix'] == e['prefix'] and int(o['time']) > int(e['time'])]
+            stop_time = min(later) if later else None
+
+        scan_files = find_trts_scan_files(folder, e['prefix'], e['time'], posfix, n_avg, max_search, stop_time)
+        if len(scan_files) == 0:
+            warnings_list.append(f"{e['file']}: no scans found, skipped.")
+            continue
+        if len(scan_files) < n_avg:
+            warnings_list.append(f"{e['file']}: found {len(scan_files)} of {n_avg} scans.")
+
+        delay = meta['pump_time'] + delay_offset
+        if np.isnan(delay):
+            warnings_list.append(f"{e['file']}: no 'Pump Probe Time' in header, skipped.")
+            continue
+
+        f1, f2 = lockin_scale_factors(meta, lockin_full_scale)
+        if multiply_ch1 is not None:
+            f1 = multiply_ch1
+        elif f1 is None:
+            f1 = 1.0
+            warnings_list.append(f"{e['file']}: no lock-in 1 sensitivity in header, channel 1 not scaled.")
+        if multiply_ch2 is not None:
+            f2 = multiply_ch2
+        elif f2 is None:
+            f2 = 1.0
+            warnings_list.append(f"{e['file']}: no lock-in 2 sensitivity in header, channel 2 not scaled.")
+
+        key = round(delay, 6)
+        g = groups.setdefault(key, {'raw': [], 'files': [], 'm1': [], 'm2': []})
+        g['raw'] += [np.genfromtxt(os.path.join(folder, f)).transpose() for f in scan_files]
+        g['m1'] += [f1] * len(scan_files)
+        g['m2'] += [f2] * len(scan_files)
+        g['files'].append({'average_file': e['file'], 'scan_files': scan_files, 'header': meta['header'], 'fields': meta['fields'],
+                           'sensitivity': meta['sensitivity'], 'factors': (f1, f2), 'header_delay': meta['pump_time']})
+
+    if progress_callback is not None:
+        progress_callback(len(entries), len(entries), '')
+
+    if not groups:
+        raise ValueError("No usable data found.")
+
+    delays = np.array(sorted(groups.keys()))
+    columns = [f'{d:g}' for d in delays]
+
+    lengths = {g['raw'][0].shape[1] for g in groups.values()}
+    if len(lengths) > 1:
+        raise ValueError(f"Scans have different numbers of time points: {sorted(lengths)}")
+
+    td, td_err, fd, fd_amp_err, fd_phase_err, scans, raw_mean, files = {}, {}, {}, {}, {}, {}, {}, []
+    names = ['E1', 'E2', 'ERef', 'EPump']
+    results = {}
+    for d, col in zip(delays, columns):
+        g = groups[d]
+        results[col] = average_trts_scans(g['raw'], multiply_ch1=g['m1'], multiply_ch2=g['m2'], **avg_kwargs)
+        scans[col] = results[col]['scans']
+        raw_mean[col] = results[col]['raw_mean']
+        if len(g['files']) > 1:
+            warnings_list.append(f"Delay {col} ps measured {len(g['files'])} times; all scans averaged together.")
+        files.append({'delay': d, 'column': col, 'n_scans': len(g['raw']),
+                      'average_files': [f['average_file'] for f in g['files']],
+                      'scan_files': sum([f['scan_files'] for f in g['files']], []),
+                      'header': g['files'][0]['header'], 'fields': g['files'][0]['fields'],
+                      'sensitivity': [f['sensitivity'] for f in g['files']], 'factors': [f['factors'] for f in g['files']],
+                      'header_delays': [f['header_delay'] for f in g['files']]})
+
+    time = results[columns[0]]['time']
+    freq = results[columns[0]]['freq']
+    for name in names:
+        td[name] = pd.DataFrame({'time': time, **{c: results[c]['td'][name][0] for c in columns}})
+        td_err[name] = pd.DataFrame({'time': time, **{c: results[c]['td'][name][1] for c in columns}})
+        fd[name] = pd.DataFrame({'freq': freq, **{c: results[c]['fd'][name][0] for c in columns}})
+        fd_amp_err[name] = pd.DataFrame({'freq': freq, **{c: results[c]['fd'][name][1] for c in columns}})
+        fd_phase_err[name] = pd.DataFrame({'freq': freq, **{c: results[c]['fd'][name][2] for c in columns}})
+
+    return {'delays': delays, 'columns': columns, 'delay_offset': delay_offset,
+            'first_file': entries[0]['file'], 'first_file_header_delay': first_meta['pump_time'], 'td': td, 'td_err': td_err, 'fd': fd,
+            'fd_amp_err': fd_amp_err, 'fd_phase_err': fd_phase_err, 'scans': scans, 'raw_mean': raw_mean,
+            'files': files, 'warnings': warnings_list}
+
+
+def save_trts_averagefd_files(data, out_dir):
+    """
+    Writes the output of import_trts_rawdata() in the same files and formats as scripts/AverageFD.py:
+    Pumpindex.dat, PumpTimes.dat, E1.dat, E2.dat, ERef.dat, EPump.dat, ERef_fd.dat, EPump_fd.dat,
+    ERef_std_fd.dat and EPump_std_fd.dat. Columns are sorted by pump-probe delay.
+
+    Parameters:
+    data (dict): Output of import_trts_rawdata().
+    out_dir (str): Folder where the files are written.
+
+    Returns:
+    list of str: Paths of the written files.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    written = []
+
+    def save(name, arr, **kw):
+        path = os.path.join(out_dir, name)
+        np.savetxt(path, arr, **kw)
+        written.append(path)
+
+    n = len(data['delays'])
+    save('Pumpindex.dat', np.arange(1, n + 1), fmt='%d', newline='\n')
+    save('PumpTimes.dat', data['delays'], fmt='%.2f', newline='\n')
+
+    # ERef/EPump in the time domain are always the combined signals, E1/E2 the scaled channels
+    for name in ['E1', 'E2', 'ERef', 'EPump']:
+        save(f'{name}.dat', data['td'][name].values, delimiter='\t', newline='\n', fmt='%-.7f')
+
+    for name in ['ERef', 'EPump']:
+        save(f'{name}_fd.dat', data['fd'][name].values, delimiter='\t', newline='\n', fmt='%-.7f')
+        # Same encoding as AverageFD: |std| = amplitude error, -angle(std) = phase error
+        std = data['fd_amp_err'][name].iloc[:, 1:].values * np.exp(-1j * data['fd_phase_err'][name].iloc[:, 1:].values)
+        save(f'{name}_std_fd.dat', np.column_stack([data['fd'][name]['freq'].values, std]), delimiter='\t', newline='\n', fmt='%-.7f')
+
+    return written
+
+
+# =====================================================================================
+# Material model of the photoexcited layer and of the unpumped material (substrate)
+# =====================================================================================
+
+def skin_depth(resistivity, wavelength, mu_r=1.0):
+    """
+    Classical skin depth of a conductor, delta = sqrt(2 rho / (omega mu)), at the frequency of light of a given
+    wavelength. The field decays as exp(-z/delta); the intensity (and the absorbed pump) as exp(-2z/delta).
+
+    Parameters:
+    resistivity (float): DC resistivity (Ohm m).
+    wavelength (float): Vacuum wavelength of the pump (m).
+    mu_r (float): Relative permeability.
+
+    Returns:
+    float: Skin depth (m).
+    """
+    omega = 2 * np.pi * c / wavelength
+    return np.sqrt(2 * resistivity / (omega * mu_r * 4e-7 * np.pi))
+
+
+def read_tds_fit_params(text, source='Step2'):
+    """
+    Reads a fit-parameter file exported by the TDS GUI (TDSAnalysisGUI.py) and returns the dielectric model, ready
+    for eps_model(). The 'Amplitude' term (a measurement correction, not part of the material) is dropped.
+
+    Parameters:
+    text (str): Content of the .csv file.
+    source (str): Column with the values to use: 'Step2', 'Step1' or 'Initial'. Missing values fall back to 'Initial'.
+
+    Returns:
+    tuple: (terms, params, missing), where terms is the list of model terms (e.g. ['Drude', 'Lorentz']), params the
+           parameters in the order of model_param_names(terms), and missing the parameters not found in the file.
+    """
+    import io, json
+    terms = None
+    for line in text.splitlines():
+        if not line.startswith('#'):
+            break
+        m = re.match(r"#\s*terms\s*=\s*(.+)$", line)
+        if m:
+            terms = list(json.loads(m.group(1)))
+    df = pd.read_csv(io.StringIO(text), comment='#')
+    if 'key' not in df or 'Initial' not in df:
+        raise ValueError("Not a TDS fit-parameter file (missing 'key'/'Initial' columns).")
+    keys = [str(k) for k in df['key']]
+    if terms is None:       # Rebuild the terms from the parameter names
+        terms = ([t for t in ('Drude', 'Drude-Smith') if f"{t}1_fp" in keys] +
+                 ['Lorentz'] * len({k.split('_')[0] for k in keys if k.startswith('Lorentz')}))
+    unknown = [t for t in terms if t not in MODEL_TERMS]
+    if unknown:
+        raise ValueError(f"Unknown model terms: {unknown}")
+    terms = [t for t in terms if t != 'Amplitude']
+
+    by_key = {str(r['key']): r for r in df.to_dict('records')}
+    params, missing = [], []
+    for name in model_param_names(terms):
+        row = by_key.get(name)
+        v = None
+        if row is not None:
+            v = row.get(source)
+            if v is None or pd.isna(v):
+                v = row.get('Initial')
+        if v is None or pd.isna(v):
+            missing.append(name)
+            v = 1.0 if name == 'eps_inf' else 0.0
+        params.append(float(v))
+    return terms, np.array(params), missing

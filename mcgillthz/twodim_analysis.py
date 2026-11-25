@@ -1,7 +1,9 @@
+import os
+import json
 import numpy as np      # type: ignore
 import pandas as pd     # type:ignore
 from scipy.optimize import minimize, curve_fit         # type: ignore
-from scipy.interpolate import PchipInterpolator, RectBivariateSpline, RegularGridInterpolator  # type: ignore
+from scipy.interpolate import PchipInterpolator, RectBivariateSpline, RegularGridInterpolator, CubicSpline  # type: ignore
 from scipy.signal import hilbert, find_peaks
 from tqdm import tqdm           # type: ignore
 from numpy.fft import fft2, fftshift, fftfreq, ifftshift   # type: ignore
@@ -33,7 +35,19 @@ def get_2d_metadata(filename):
     return metadata
 
 
-def fit_leak_NL(NL_df, A_df, tau_min, tau_max, t_min, t_max, C0=1e-3, tau_step=None):
+def fit_leak_NL(NL_df, A_df, tau_min, tau_max, t_min, t_max, C0=1e-3, tau_step=None, tau_linear=False):
+    """
+    Fits and subtracts a leak of the form C * A, with complex C = C_re + i C_im applied as
+    C_re * A - C_im * Hilbert(A).
+
+    If tau_linear is True, C varies linearly with the excitation delay, C(tau) = C + dC * tau,
+    which captures a leak amplitude/phase that drifts across the scan. The model is linear in
+    its parameters, so it is solved exactly with least squares. Outside [tau_min, tau_max],
+    C is held at its value at the nearest edge of the fit window.
+
+    Returns the leak-subtracted dataframe and [C_amp, C_phase], or
+    [C_amp, C_phase, dC_amp, dC_phase] (C at tau = 0, dC per ps of tau) if tau_linear is True.
+    """
     ts = NL_df['time'].values
     if tau_step is not None:
         zero_idx = np.argmin(np.abs(NL_df.columns[1:].astype(float)))
@@ -53,7 +67,26 @@ def fit_leak_NL(NL_df, A_df, tau_min, tau_max, t_min, t_max, C0=1e-3, tau_step=N
 
     hilb_A = np.imag(hilbert(E_A, axis=0))
     red_hilb = hilb_A[mask_2d].copy()
-    
+
+    if tau_linear:
+        tau_grid = np.broadcast_to(np.asarray(taus, dtype=float)[np.newaxis, :], mask_2d.shape)
+        red_tau = tau_grid[mask_2d]
+        design = np.column_stack([red_A, -red_hilb, red_tau * red_A, -red_tau * red_hilb])
+        (C_re_opt, C_im_opt, dC_re_opt, dC_im_opt), *_ = np.linalg.lstsq(design, red_NL, rcond=None)
+
+        # Outside the fit window, hold C at its value at the nearest window edge rather than
+        # extrapolating the linear trend (extrapolation over-subtracts where A overlaps B)
+        tau_fit = np.asarray(taus, dtype=float)[tau_region]
+        tau_eff = np.clip(tau_grid, tau_fit.min(), tau_fit.max())
+        C_re_tau = C_re_opt + dC_re_opt * tau_eff
+        C_im_tau = C_im_opt + dC_im_opt * tau_eff
+        no_bg_data = E_NL.values - (C_re_tau * E_A.values - C_im_tau * hilb_A)
+
+        df_out = pd.DataFrame(no_bg_data, columns=NL_df.columns[1:])
+        df_out.insert(0, 'time', ts)
+        return df_out, [np.hypot(C_re_opt, C_im_opt), np.arctan2(C_im_opt, C_re_opt),
+                        np.hypot(dC_re_opt, dC_im_opt), np.arctan2(dC_im_opt, dC_re_opt)]
+
     def leak_residual(params, NL_w_leak, A_field, A_imag):
         C_re , C_im = params
         simulated_blank = C_re * A_field - C_im * A_imag 
@@ -76,7 +109,36 @@ def fit_leak_NL(NL_df, A_df, tau_min, tau_max, t_min, t_max, C0=1e-3, tau_step=N
     return df_out, [C_amp, C_phase]
 
 
-def subtract_leak_NL(df, tau_min, tau_max, t_min, t_max, tau_step=None, corner_taper=True):
+def _to_moving_frame(ts, taus, data, cols, t_min, t_max, subpixel):
+    """
+    Sums the columns `cols` of data in the moving frame t' = t + tau, keeping only the points whose
+    lab-frame time lies inside (t_min, t_max). Returns (sum, count) on the ts grid.
+    """
+    t_step = ts[1] - ts[0]
+    sum_valid = np.zeros_like(ts, dtype=float)
+    count_valid = np.zeros_like(ts, dtype=float)
+    for j in cols:
+        if subpixel:
+            t_lab = ts - taus[j]
+            ok = (t_lab > t_min) & (t_lab < t_max) & (t_lab >= ts[0]) & (t_lab <= ts[-1])
+            sum_valid[ok] += CubicSpline(ts, data[:, j])(t_lab[ok])
+            count_valid[ok] += 1
+        else:
+            shift_indices = int(round(taus[j] / t_step))
+            column_data = np.roll(data[:, j], shift_indices)
+            column_mask = np.roll((ts > t_min) & (ts < t_max), shift_indices)
+            if shift_indices > 0:
+                column_mask[:shift_indices] = False
+            elif shift_indices < 0:
+                column_mask[shift_indices:] = False
+            sum_valid[column_mask] += column_data[column_mask]
+            count_valid[column_mask] += 1
+    return sum_valid, count_valid
+
+
+def subtract_leak_NL(df, tau_min, tau_max, t_min, t_max, tau_step=None, corner_taper=True,
+                     subpixel=False, taper=None, A_df=None, env_threshold=0.1, tau_linear=False,
+                     return_params=False):
     """
     Removes a delay-dependent leakage signal (e.g., pump scatter or EOS artifacts)
     by averaging the signal in a shifted time coordinate frame.
@@ -85,10 +147,11 @@ def subtract_leak_NL(df, tau_min, tau_max, t_min, t_max, tau_step=None, corner_t
     1. Selecting data within a specified time/delay window in the unshifted laboratory frame.
     2. Shifting the data (and the window mask) for each delay step so that the feature becomes stationary.
     3. Averaging the valid data points for each shifted time to compute the mean leakage profile.
-       Optionally applies a cosine taper in the transposed frame to suppress noise from the
-       upper-right and lower-left corners of the rectangular lab-frame window, where only a
-       reduced number of tau columns contribute to the average.
+       A taper is then applied to the profile (see `taper`), to suppress the noisy edges of the
+       average where only a few tau columns contribute.
     4. Shifting the calculated mean profile back to the original coordinate system.
+       Optionally (tau_linear), the moved-back profile is rescaled by a complex factor that varies
+       linearly with tau, fitted inside the window.
     5. Subtracting this reconstructed background from the original data.
 
     Parameters
@@ -106,17 +169,38 @@ def subtract_leak_NL(df, tau_min, tau_max, t_min, t_max, tau_step=None, corner_t
     tau_step : float, optional
         If provided, overrides the tau axis by computing it from the column index and this step.
     corner_taper : bool, optional
-        If True (default), applies a cosine taper in the transposed coordinate frame to the
-        rows where count_valid < count_max. This suppresses the noise introduced by the
-        upper-right and lower-left corners of the rectangular lab-frame selection window,
-        where only a few tau columns overlap and the average is noisy. The taper is a
-        half-cosine that smoothly goes from 0 (at count_valid=0) to 1 (at count_valid=count_max).
+        Used only when `taper` is None: True (default) selects taper='count', False selects 'none'.
+    subpixel : bool, optional
+        If True, shifts each column by exactly tau using cubic-spline interpolation, instead of
+        rounding the shift to a whole number of pixels (default False, the original behaviour).
+    taper : {'count', 'envelope', 'none'}, optional
+        'count': half-cosine weight on the fill fraction count_valid / count_max of each row of the
+        transposed frame (the original corner taper). For a ringing pulse this also attenuates
+        the leak tail, which sits in partially filled rows.
+        'envelope': keeps the profile only where the A pulse has energy. The Hilbert envelope of A is
+        averaged in the moving frame, and the profile is weighted by a half-cosine ramp from 0
+        (envelope = 0) to 1 (envelope >= env_threshold * its maximum). Requires A_df.
+        'none': no taper.
+    A_df : pandas.DataFrame, optional
+        The A channel, needed for taper='envelope'.
+    env_threshold : float, optional
+        Fraction of the maximum A envelope above which the profile is kept in full (default 0.1).
+    tau_linear : bool, optional
+        If True, the moved-back profile P is rescaled as C(tau) * P with complex
+        C(tau) = C + dC * tau (applied as Re(C) P - Im(C) Hilbert(P)), fitted with least squares
+        inside the window. Outside [tau_min, tau_max], C is held at its value at the nearest edge.
+        C is relative to the averaged profile, so C = 1 and dC = 0 mean no correction.
+    return_params : bool, optional
+        If True, also returns the fitted [C_amp, C_phase, dC_amp, dC_phase] (C at tau = 0, dC per ps
+        of tau), or None when tau_linear is False.
 
     Returns
     -------
     df_out : pandas.DataFrame
         The 2D spectroscopy data with the calculated leakage background subtracted.
         Structured exactly like the input df.
+    params : list or None
+        Only if return_params is True.
     """
 
     ts = df['time'].values
@@ -125,83 +209,83 @@ def subtract_leak_NL(df, tau_min, tau_max, t_min, t_max, tau_step=None, corner_t
         taus = (np.arange(len(df.columns) - 1) - zero_idx) * tau_step
     else:
         taus = df.columns[1:].astype(float)
+    taus = np.asarray(taus, dtype=float)
     data = df.drop(columns='time').values
 
     t_step = ts[1] - ts[0]
+    if taper is None:
+        taper = 'count' if corner_taper else 'none'
 
-    # Define mask in unshifted (laboratory) frame
+    # Window in the unshifted (laboratory) frame
     tau_region = (taus > tau_min) & (taus < tau_max)
     t_region = (ts > t_min) & (ts < t_max)
-    mask_2d = t_region[:, np.newaxis] & tau_region[np.newaxis, :]
+    cols = np.where(tau_region)[0]
 
-    shifted_data = np.zeros_like(data)
-    shifted_mask = np.zeros_like(mask_2d, dtype=bool)
-
-    for j, tau in enumerate(taus):
-        shift_indices = int(round(tau / t_step))
-        column_data = data[:, j]
-        column_mask = mask_2d[:, j]
-
-        if shift_indices > 0:
-            # Shift down (forward in time)
-            shifted_data[:, j] = np.roll(column_data, shift_indices)
-            shifted_data[:shift_indices, j] = 0
-
-            shifted_mask[:, j] = np.roll(column_mask, shift_indices)
-            shifted_mask[:shift_indices, j] = False
-        elif shift_indices < 0:
-            # Shift up (backward in time)
-            shifted_data[:, j] = np.roll(column_data, shift_indices)
-            shifted_data[shift_indices:, j] = 0
-
-            shifted_mask[:, j] = np.roll(column_mask, shift_indices)
-            shifted_mask[shift_indices:, j] = False
-        else:
-            shifted_data[:, j] = column_data
-            shifted_mask[:, j] = column_mask
-
-    # Calculate masked average over valid tau columns
-    sum_valid = np.sum(shifted_data * shifted_mask, axis=1)
-    count_valid = np.sum(shifted_mask, axis=1)
-
-    avg_leak = np.zeros_like(ts)
+    # Masked average over valid tau columns, in the moving frame
+    sum_valid, count_valid = _to_moving_frame(ts, taus, data, cols, t_min, t_max, subpixel)
+    avg_leak = np.zeros_like(ts, dtype=float)
     valid_rows = count_valid > 0
     avg_leak[valid_rows] = sum_valid[valid_rows] / count_valid[valid_rows]
 
-    # --- Corner taper in the transposed (shifted) coordinate frame ---
-    # In the transposed frame, the rectangular lab-frame window maps to a parallelogram.
-    # The count_valid profile is trapezoidal: it ramps up on the lower-left corner,
-    # stays flat at count_max in the center, then ramps back down at the upper-right corner.
-    # We apply a half-cosine taper that smoothly weights the avg_leak to 0 wherever
-    # count_valid < count_max, suppressing the noisy corner contributions without a
-    # hard discontinuity.
-    if corner_taper:
+    # --- Taper in the transposed (shifted) coordinate frame ---
+    # In the transposed frame, the rectangular lab-frame window maps to a parallelogram, so rows
+    # near its corners are averaged over only a few tau columns and are noisy.
+    if taper == 'count':
+        # Half-cosine weight on the fill fraction: 0 for empty rows, 1 for fully-filled rows
         count_max = np.max(count_valid)
         if count_max > 1:
-            # Normalized fill fraction in [0, 1]; 0 for empty rows, 1 for fully-filled rows
             fill_fraction = np.where(valid_rows, count_valid / count_max, 0.0)
-            # Half-cosine taper: w = 0.5 * (1 - cos(pi * fill_fraction))
-            # => 0 when fill_fraction=0, 1 when fill_fraction=1
-            corner_weight = 0.5 * (1.0 - np.cos(np.pi * fill_fraction))
-            avg_leak *= corner_weight
+            avg_leak *= 0.5 * (1.0 - np.cos(np.pi * fill_fraction))
+    elif taper == 'envelope':
+        # Keep the profile only where the A pulse itself has energy in the moving frame
+        if A_df is None:
+            raise ValueError("taper='envelope' requires A_df")
+        env_A = np.abs(hilbert(A_df.drop(columns='time').values, axis=0))
+        env_sum, env_count = _to_moving_frame(ts, taus, env_A, cols, ts[0] - 1, ts[-1] + 1, subpixel)
+        env = np.where(env_count > 0, env_sum / np.maximum(env_count, 1), 0.0)
+        env_frac = np.clip(env / (env_threshold * env.max()), 0.0, 1.0)
+        avg_leak *= valid_rows * 0.5 * (1.0 - np.cos(np.pi * env_frac))
+    elif taper != 'none':
+        raise ValueError(f"Unknown taper '{taper}'")
 
     # Shift back to subtract
-    shifted_background = np.zeros_like(data)
+    shifted_background = np.zeros_like(data, dtype=float)
+    if subpixel:
+        avg_spline = CubicSpline(ts, avg_leak)
     for j, tau in enumerate(taus):
-        shift_indices = int(round(-tau / t_step))
-        column_background = np.roll(avg_leak, shift_indices)
+        if subpixel:
+            t_moving = ts + tau
+            ok = (t_moving >= ts[0]) & (t_moving <= ts[-1])
+            shifted_background[ok, j] = avg_spline(t_moving[ok])
+        else:
+            shift_indices = int(round(-tau / t_step))
+            column_background = np.roll(avg_leak, shift_indices)
 
-        if shift_indices > 0:
-            column_background[:shift_indices] = 0
-        elif shift_indices < 0:
-            column_background[shift_indices:] = 0
+            if shift_indices > 0:
+                column_background[:shift_indices] = 0
+            elif shift_indices < 0:
+                column_background[shift_indices:] = 0
 
-        shifted_background[:, j] = column_background
+            shifted_background[:, j] = column_background
+
+    params = None
+    if tau_linear:
+        hilb_bg = np.imag(hilbert(shifted_background, axis=0))
+        mask_2d = t_region[:, np.newaxis] & tau_region[np.newaxis, :]
+        tau_grid = np.broadcast_to(taus[np.newaxis, :], data.shape)
+        red_bg, red_hilb, red_tau = shifted_background[mask_2d], hilb_bg[mask_2d], tau_grid[mask_2d]
+        design = np.column_stack([red_bg, -red_hilb, red_tau * red_bg, -red_tau * red_hilb])
+        (C_re, C_im, dC_re, dC_im), *_ = np.linalg.lstsq(design, data[mask_2d], rcond=None)
+        tau_eff = np.clip(tau_grid, taus[tau_region].min(), taus[tau_region].max())
+        shifted_background = (C_re + dC_re * tau_eff) * shifted_background - (C_im + dC_im * tau_eff) * hilb_bg
+        params = [np.hypot(C_re, C_im), np.arctan2(C_im, C_re), np.hypot(dC_re, dC_im), np.arctan2(dC_im, dC_re)]
 
     no_bg_data = data - shifted_background
 
     df_out = pd.DataFrame(no_bg_data, columns=df.columns[1:])
     df_out.insert(0, 'time', ts)
+    if return_params:
+        return df_out, params
     return df_out
 
 
@@ -877,6 +961,74 @@ def run_2d_calibration(file_path, min_time=1, max_time=18, peak_height=1.0, orde
         'normalized_intensity': normalized_intensity
     }
 
+
+
+
+# ---------------------------------------------------------
+# Channel-assignment (flip) model
+# ---------------------------------------------------------
+# The acquisition cycles through four chopper states: '0' (no pulse), 'A', 'B' and 'AB'.
+# Each saved channel is the signal of its slot minus the signal of the '0' slot. A
+# channel-assignment error means the physical states landed in the wrong slots, so a
+# flip is described by the physical state recorded in each slot. Since the slot
+# signals are known up to a constant, any such permutation can be undone exactly.
+# Slots are listed in the package's channel order, so the correct assignment reads P(AB,A,B,0).
+CHOPPER_STATES = ('AB', 'A', 'B', '0')
+
+KNOWN_FLIPS = {
+    'A':    {'AB': 'B', 'A': '0',  'B': 'AB', '0': 'A'},   # A chopper out of phase,  P(B,0,AB,A)
+    'both': {'AB': 'A', 'A': 'AB', 'B': '0',  '0': 'B'},   # B chopper out of phase,  P(A,AB,0,B)
+    'B':    {'AB': '0', 'A': 'AB', 'B': 'A',  '0': 'B'},   # Cyclic shift of the sequence, P(0,AB,A,B)
+}
+
+
+def flip_type_to_perm(flip_type):
+    """
+    Converts a flip type into a {slot: recorded_state} dictionary.
+    Accepts a key of KNOWN_FLIPS, a permutation dictionary, or a label 'P(sAB,sA,sB,s0)'
+    giving the state recorded in the AB, A, B and 0 slots (correct assignment: 'P(AB,A,B,0)').
+    """
+    if isinstance(flip_type, dict):
+        return flip_type
+    if flip_type in KNOWN_FLIPS:
+        return KNOWN_FLIPS[flip_type]
+    if isinstance(flip_type, str) and flip_type.startswith('P(') and flip_type.endswith(')'):
+        states = flip_type[2:-1].split(',')
+        if sorted(states) == sorted(CHOPPER_STATES):
+            return dict(zip(CHOPPER_STATES, states))
+    raise ValueError(f"Unknown flip type: {flip_type}")
+
+
+def perm_to_flip_type(perm):
+    """Inverse of flip_type_to_perm. Known flips keep their short names."""
+    for name, known in KNOWN_FLIPS.items():
+        if known == perm:
+            return name
+    return 'P(' + ','.join(perm[s] for s in CHOPPER_STATES) + ')'
+
+
+def all_flip_types():
+    """All 23 non-trivial slot permutations, known flips first."""
+    from itertools import permutations
+    types = list(KNOWN_FLIPS.keys())
+    for states in permutations(CHOPPER_STATES):
+        perm = dict(zip(CHOPPER_STATES, states))
+        name = perm_to_flip_type(perm)
+        if states != CHOPPER_STATES and name not in types:
+            types.append(name)
+    return types
+
+
+def unscramble_channels(A, B, AB, flip_type):
+    """
+    Recovers the true (A, B, AB) traces from traces recorded with a channel-assignment error.
+    Works on arrays of any (matching) shape.
+    """
+    perm = flip_type_to_perm(flip_type)
+    slots = {'0': np.zeros_like(A), 'A': A, 'B': B, 'AB': AB}
+    # Physical state signal (up to a constant) = signal of the slot it was recorded in
+    state = {perm[slot]: slots[slot] for slot in CHOPPER_STATES}
+    return state['A'] - state['0'], state['B'] - state['0'], state['AB'] - state['0']
 
 
 
@@ -1626,20 +1778,11 @@ class THzExp:
                 old_A = A.iloc[:, col].values.copy()
                 old_B = B.iloc[:, col].values.copy()
                 old_AB = AB.iloc[:, col].values.copy()
-                
-                if flip_type == 'B':
-                    new_AB = old_A - old_AB
-                    new_A = old_B - old_AB
-                    new_B = -old_AB
-                elif flip_type == 'A':
-                    new_AB = old_B - old_A
-                    new_A = -old_A
-                    new_B = old_AB - old_A
-                elif flip_type == 'both':
-                    new_AB = -old_B
-                    new_A = old_AB - old_B
-                    new_B = old_A - old_B
-                else:
+
+                # Known types ('A', 'B', 'both') and general slot permutations (see KNOWN_FLIPS)
+                try:
+                    new_A, new_B, new_AB = unscramble_channels(old_A, old_B, old_AB, flip_type)
+                except ValueError:
                     return NL, AB, A, B
 
                 # Apply new arrays
@@ -1779,12 +1922,254 @@ class THzExp:
                 self.NL, self.AB, self.A, self.B = NL1, AB1, A1, B1
                 return 1
 
+    # ---------------------------------------------------------
+    # Nonlinear-channel based anomaly detection and classification
+    # ---------------------------------------------------------
+    def _fit_A_slope(self):
+        """Robust linear fit of the A-pulse peak arrival time versus tau. Returns the slope."""
+        ts = self.A['time'].values
+        taus = self.A.columns[1:].astype(float).values
+        if len(taus) < 2 or np.ptp(taus) == 0:
+            return 0.0
+
+        data_A = self.A.drop(columns='time').values
+        peak_t = ts[np.argmax(np.abs(data_A), axis=0)]
+
+        # Only fit where the main peak is inside the time window
+        valid = taus <= abs(ts.min())
+        if np.sum(valid) < 2 or np.ptp(taus[valid]) == 0:
+            valid = np.ones(len(taus), dtype=bool)
+        slope, intercept = np.polyfit(taus[valid], peak_t[valid], 1)
+
+        # Refit without outliers, since flipped/noisy traces have their peak elsewhere
+        resid = np.abs(peak_t - (slope * taus + intercept))
+        inliers = valid & (resid <= 3 * 1.4826 * np.median(resid[valid]) + (ts[1] - ts[0]))
+        if np.sum(inliers) >= 2 and np.ptp(taus[inliers]) > 0:
+            slope, intercept = np.polyfit(taus[inliers], peak_t[inliers], 1)
+        return slope
+
+    @staticmethod
+    def _shift_traces(data, ts, shifts):
+        """Returns out[:, j](t) = data[:, j](t + shifts[j]), with zeros outside the time window."""
+        out = np.zeros_like(data)
+        for j, s in enumerate(shifts):
+            out[:, j] = np.interp(ts + s, ts, data[:, j], left=0.0, right=0.0)
+        return out
+
+    @staticmethod
+    def _neighbour_indices(j, n_tau, n_neighbors, exclude=()):
+        """Up to n_neighbors closest indices on each side of j, skipping the excluded ones."""
+        left = [k for k in range(j - 1, -1, -1) if k not in exclude][:n_neighbors]
+        right = [k for k in range(j + 1, n_tau) if k not in exclude][:n_neighbors]
+        return left + right
+
+    def detect_anomalies(self, nl_threshold=5.0, linear_threshold=5.0, accept_ratio=3.0, n_neighbors=3,
+                         detect_channels=('NL', 'A', 'B', 'AB'), candidates='all', t_min=-np.inf, t_max=np.inf):
+        """
+        Detects bad tau traces by looking for large changes in the nonlinear channel (and in the
+        linear channels), then classifies each one as a channel-assignment error or as noise.
+
+        Every trace is compared with the point-wise median of its neighbours along tau (channel A
+        in its stationary frame). The RMS residual of each channel is normalized by its typical
+        (median) value across all taus, so a ratio of 1 means 'as consistent as a normal trace'.
+
+        For each flagged trace, all candidate channel-assignment corrections are applied to the
+        A, B and AB traces and re-scored against references built without the flagged traces.
+        If one candidate makes every channel (A, B, AB and the resulting NL) consistent with its
+        neighbours, the trace is a flip that can be undone analytically ('flip'). Otherwise it is
+        a noisy trace, to be replaced by interpolating the neighbouring taus ('average').
+
+        Parameters
+        ----------
+        nl_threshold : float, optional
+            Residual ratio above which the NL channel flags a trace. Default is 5.
+        linear_threshold : float, optional
+            Residual ratio above which A, B or AB flag a trace. Default is 5.
+        accept_ratio : float, optional
+            Maximum residual ratio (over A, B, AB and NL) for a correction to be accepted. Default is 3.
+        n_neighbors : int, optional
+            Number of neighbouring taus on each side used to build the median reference. Default is 3.
+        detect_channels : tuple of str, optional
+            Channels used for flagging. Default is ('NL', 'A', 'B', 'AB').
+        candidates : 'all', 'known' or list, optional
+            Flip types to test. 'all' tests the 23 slot permutations, 'known' only 'A', 'B' and 'both'.
+        t_min, t_max : float, optional
+            Time range (ps) used to compute the residuals.
+
+        Returns
+        -------
+        anomalies : list of dict
+            One entry per bad trace with keys 'idx', 'tau', 'flagged_by', 'ratios' (identity),
+            'action' ('flip' or 'average'), 'type' (best flip type), 'score' (best max ratio)
+            and 'score_orig' (max ratio of the uncorrected trace).
+        """
+        if candidates == 'all':
+            candidates = all_flip_types()
+        elif candidates == 'known':
+            candidates = list(KNOWN_FLIPS.keys())
+
+        ts = self.A['time'].values
+        taus = self.A.columns[1:].astype(float).values
+        n_tau = len(taus)
+        if n_tau < 3:
+            return []
+        tmask = (ts >= t_min) & (ts <= t_max)
+
+        data_A = self.A.drop(columns='time').values
+        data_B = self.B.drop(columns='time').values
+        data_AB = self.AB.drop(columns='time').values
+        data_NL = data_AB - data_A - data_B
+
+        slope = self._fit_A_slope()
+        A_stat = self._shift_traces(data_A, ts, slope * taus)
+
+        def build_refs(exclude):
+            ref_A, ref_B, ref_NL = (np.zeros_like(data_A) for _ in range(3))
+            for j in range(n_tau):
+                nb = self._neighbour_indices(j, n_tau, n_neighbors, exclude) or [j]
+                ref_A[:, j] = np.median(A_stat[:, nb], axis=1)
+                ref_B[:, j] = np.median(data_B[:, nb], axis=1)
+                ref_NL[:, j] = np.median(data_NL[:, nb], axis=1)
+            # AB reference in the lab frame, consistent with AB = A + B + NL
+            ref_AB = self._shift_traces(ref_A, ts, -slope * taus) + ref_B + ref_NL
+            return ref_A, ref_B, ref_AB, ref_NL
+
+        def residuals(j, a, b, ab, refs):
+            ref_A, ref_B, ref_AB, ref_NL = refs
+            a_stat = np.interp(ts + slope * taus[j], ts, a, left=0.0, right=0.0)
+            rms = lambda x: np.sqrt(np.mean(x[tmask]**2))
+            return {'A': rms(a_stat - ref_A[:, j]), 'B': rms(b - ref_B[:, j]),
+                    'AB': rms(ab - ref_AB[:, j]), 'NL': rms((ab - a - b) - ref_NL[:, j])}
+
+        # ---------------------------------------------------------
+        # 1. Flag traces with a large change in any channel
+        # ---------------------------------------------------------
+        refs = build_refs(exclude=())
+        res = [residuals(j, data_A[:, j], data_B[:, j], data_AB[:, j], refs) for j in range(n_tau)]
+        scale = {ch: max(np.median([r[ch] for r in res]), np.finfo(float).tiny) for ch in ('A', 'B', 'AB', 'NL')}
+        ratio = lambda r: {ch: r[ch] / scale[ch] for ch in r}
+
+        def flagged_channels(rat):
+            return [ch for ch in detect_channels
+                    if rat[ch] > (nl_threshold if ch == 'NL' else linear_threshold)]
+
+        flagged = [j for j in range(n_tau) if flagged_channels(ratio(res[j]))]
+        if not flagged:
+            return []
+
+        # ---------------------------------------------------------
+        # 2. Classify against references built without the flagged traces
+        # ---------------------------------------------------------
+        refs = build_refs(exclude=set(flagged))
+        anomalies = []
+        for j in flagged:
+            a, b, ab = data_A[:, j], data_B[:, j], data_AB[:, j]
+            rat_orig = ratio(residuals(j, a, b, ab, refs))
+            reasons = flagged_channels(rat_orig)
+            if not reasons:
+                # Only looked bad because a flagged neighbour contaminated its reference
+                continue
+
+            best_type, best_score = None, np.inf
+            for ft in candidates:
+                score = max(ratio(residuals(j, *unscramble_channels(a, b, ab, ft), refs)).values())
+                if score < best_score:
+                    best_type, best_score = ft, score
+
+            anomalies.append({
+                'idx': j, 'tau': taus[j], 'flagged_by': reasons, 'ratios': rat_orig,
+                'action': 'flip' if best_score < accept_ratio else 'average',
+                'type': best_type, 'score': best_score, 'score_orig': max(rat_orig.values()),
+            })
+        return anomalies
+
+    def interpolate_tau(self, tau_index, exclude=()):
+        """
+        Replaces the traces at tau_index by a linear interpolation (along tau) of the closest
+        traces on each side that are not in exclude. Channel A is interpolated in its stationary
+        frame, B and NL in the lab frame, and AB = A + B + NL.
+
+        Returns
+        -------
+        NL, AB, A, B : pd.DataFrame
+            The corrected dataframes.
+        """
+        A, B, AB, NL = self.A.copy(), self.B.copy(), self.AB.copy(), self.NL.copy()
+        ts = A['time'].values
+        taus = A.columns[1:].astype(float).values
+        exclude = set(exclude) | {tau_index}
+
+        left = [k for k in range(tau_index - 1, -1, -1) if k not in exclude][:1]
+        right = [k for k in range(tau_index + 1, len(taus)) if k not in exclude][:1]
+        if not left and not right:
+            return NL, AB, A, B
+        lo = left[0] if left else right[0]
+        hi = right[0] if right else left[0]
+        w = 0.0 if lo == hi else (taus[tau_index] - taus[lo]) / (taus[hi] - taus[lo])
+
+        col = tau_index + 1
+        for df in [B, NL]:
+            df.iloc[:, col] = (1 - w) * df.iloc[:, lo + 1].values + w * df.iloc[:, hi + 1].values
+
+        slope = self._fit_A_slope()
+        stat = lambda k: np.interp(ts + slope * taus[k], ts, A.iloc[:, k + 1].values, left=0.0, right=0.0)
+        stat_avg = (1 - w) * stat(lo) + w * stat(hi)
+        A.iloc[:, col] = np.interp(ts - slope * taus[tau_index], ts, stat_avg, left=0.0, right=0.0)
+
+        AB.iloc[:, col] = A.iloc[:, col].values + B.iloc[:, col].values + NL.iloc[:, col].values
+        return NL, AB, A, B
+
+    def correct_anomalies(self, anomalies):
+        """
+        Applies the corrections returned by detect_anomalies, in place. Flips are undone first,
+        then noisy traces are interpolated from the closest traces that are not noisy.
+        """
+        for an in anomalies:
+            if an['action'] == 'flip':
+                self.NL, self.AB, self.A, self.B = self.correct_flip(an['idx'], an['type'], how=2)
+
+        noisy = {an['idx'] for an in anomalies if an['action'] == 'average'}
+        for j in sorted(noisy):
+            self.NL, self.AB, self.A, self.B = self.interpolate_tau(j, exclude=noisy)
+
+    def detect_and_correct(self, max_iter=3, **kwargs):
+        """
+        Runs detect_anomalies and correct_anomalies until no anomaly is left (or max_iter passes).
+        kwargs are passed to detect_anomalies. Returns the list of all corrections applied.
+        """
+        applied = []
+        for _ in range(max_iter):
+            anomalies = self.detect_anomalies(**kwargs)
+            if not anomalies:
+                break
+            self.correct_anomalies(anomalies)
+            applied.extend(anomalies)
+        return applied
+
     def apply_pipeline(self, 
                        leak_method='Fit', 
                        leak_tau_min=0.0, 
                        leak_tau_max=5.0, 
                        leak_t_min=-7.0, 
                        leak_t_max=-1.0, 
+                       apply_leak_A=True,
+                       leak_tau_linear=False,
+                       leak_avg_subpixel=True,
+                       leak_avg_taper='envelope',
+                       leak_avg_env_thr=0.1,
+                       apply_leak_B=False,
+                       leak_tau_min_B=0.0,
+                       leak_tau_max_B=1.0,
+                       leak_t_min_B=-1.0,
+                       leak_t_max_B=2.0,
+                       leak_method_B='Average',
+                       apply_leak_B2=False,
+                       leak_tau_min_B2=0.0,
+                       leak_tau_max_B2=1.0,
+                       leak_t_min_B2=-1.0,
+                       leak_t_max_B2=2.0,
+                       leak_method_B2='Average',
+                       leak_sub_order='Channel A first',
                        win_w_type='tukey', 
                        win_tukey_alpha=0.5, 
                        win_min_time=-9.0, 
@@ -1797,9 +2182,21 @@ class THzExp:
                        win_t_base_min=-2.0, 
                        win_t_base_max=-1.0, 
                        fft2d_Nt=1024, 
-                       fft2d_Ntau=512):
+                       fft2d_Ntau=512,
+                       config=None,
+                       **kwargs):
         """
         Runs the full 2D coherent THz spectroscopy data-processing pipeline.
+        Supports all 3 background subtraction methods available in the GUI:
+        - "Channel A first"
+        - "Channel B first"
+        - "Simultaneous"
+        As well as individual channel configurations for Channel A (Moving), Channel B (Still), and Channel B2 (Still).
+        For Channel A, leak_tau_linear lets the leak coefficient vary linearly with tau (both methods), and
+        leak_avg_subpixel / leak_avg_taper / leak_avg_env_thr set the "Average" method options of subtract_leak_NL.
+
+        Parameters can be supplied directly, via **kwargs, or through a dictionary/JSON file path passed to `config`.
+
         This updates:
         - self.no_bg: leakage-subtracted nonlinear signal
         - self.windowed: windowed nonlinear signal
@@ -1808,13 +2205,138 @@ class THzExp:
         - self.ft_1d_df: 1D time-frequency data frame
         - self.fft_A_avg, self.fft_B_avg: average linear reference spectrums
         """
-        # 1. Leak subtraction/fitting
-        if leak_method == 'Average':
-            self.no_bg = subtract_leak_NL(self.NL, leak_tau_min, leak_tau_max, leak_t_min, leak_t_max, tau_step=self.tau_step)
-        elif leak_method == 'Fit':
-            self.no_bg, _ = fit_leak_NL(self.NL, self.A, leak_tau_min, leak_tau_max, leak_t_min, leak_t_max, tau_step=self.tau_step)
-        else:
-            self.no_bg = self.NL.copy()
+        cfg_dict = {}
+        if config is not None:
+            if isinstance(config, (str, os.PathLike)):
+                with open(config, 'r') as f:
+                    cfg_dict = json.load(f)
+            elif isinstance(config, dict):
+                cfg_dict = config
+        elif isinstance(leak_method, dict):
+            cfg_dict = leak_method
+            leak_method = 'Fit'
+        elif isinstance(leak_method, (str, os.PathLike)) and str(leak_method).endswith('.json'):
+            with open(leak_method, 'r') as f:
+                cfg_dict = json.load(f)
+            leak_method = 'Fit'
+
+        for k, v in kwargs.items():
+            cfg_dict[k] = v
+
+        if cfg_dict:
+            leak_method = cfg_dict.get('leak_method', leak_method)
+            leak_tau_min = float(cfg_dict.get('leak_tau_min', leak_tau_min))
+            leak_tau_max = float(cfg_dict.get('leak_tau_max', leak_tau_max))
+            leak_t_min = float(cfg_dict.get('leak_t_min', leak_t_min))
+            leak_t_max = float(cfg_dict.get('leak_t_max', leak_t_max))
+            apply_leak_A = bool(cfg_dict.get('apply_leak_A', apply_leak_A))
+            leak_tau_linear = bool(cfg_dict.get('leak_tau_linear', leak_tau_linear))
+            leak_avg_subpixel = bool(cfg_dict.get('leak_avg_subpixel', leak_avg_subpixel))
+            leak_avg_taper = cfg_dict.get('leak_avg_taper', leak_avg_taper)
+            leak_avg_env_thr = float(cfg_dict.get('leak_avg_env_thr', leak_avg_env_thr))
+
+            apply_leak_B = bool(cfg_dict.get('apply_leak_B', apply_leak_B))
+            leak_tau_min_B = float(cfg_dict.get('leak_tau_min_B', leak_tau_min_B))
+            leak_tau_max_B = float(cfg_dict.get('leak_tau_max_B', leak_tau_max_B))
+            leak_t_min_B = float(cfg_dict.get('leak_t_min_B', leak_t_min_B))
+            leak_t_max_B = float(cfg_dict.get('leak_t_max_B', leak_t_max_B))
+            leak_method_B = cfg_dict.get('leak_method_B', leak_method_B)
+
+            apply_leak_B2 = bool(cfg_dict.get('apply_leak_B2', apply_leak_B2))
+            leak_tau_min_B2 = float(cfg_dict.get('leak_tau_min_B2', leak_tau_min_B2))
+            leak_tau_max_B2 = float(cfg_dict.get('leak_tau_max_B2', leak_tau_max_B2))
+            leak_t_min_B2 = float(cfg_dict.get('leak_t_min_B2', leak_t_min_B2))
+            leak_t_max_B2 = float(cfg_dict.get('leak_t_max_B2', leak_t_max_B2))
+            leak_method_B2 = cfg_dict.get('leak_method_B2', leak_method_B2)
+
+            leak_sub_order = cfg_dict.get('leak_sub_order', leak_sub_order)
+
+            win_w_type = cfg_dict.get('win_w_type', win_w_type)
+            win_tukey_alpha = float(cfg_dict.get('win_tukey_alpha', win_tukey_alpha))
+            win_min_time = float(cfg_dict.get('win_min_time', win_min_time))
+            win_max_time = float(cfg_dict.get('win_max_time', win_max_time))
+            win_flat_tau_start = float(cfg_dict.get('win_flat_tau_start', win_flat_tau_start))
+            win_flat_tau_end = float(cfg_dict.get('win_flat_tau_end', win_flat_tau_end))
+            win_min_tau = float(cfg_dict.get('win_min_tau', win_min_tau))
+            win_max_tau = float(cfg_dict.get('win_max_tau', win_max_tau))
+            win_sub_baseline = bool(cfg_dict.get('win_sub_baseline', win_sub_baseline))
+            win_t_base_min = float(cfg_dict.get('win_t_base_min', win_t_base_min))
+            win_t_base_max = float(cfg_dict.get('win_t_base_max', win_t_base_max))
+            fft2d_Nt = int(cfg_dict.get('fft2d_Nt', fft2d_Nt))
+            fft2d_Ntau = int(cfg_dict.get('fft2d_Ntau', fft2d_Ntau))
+
+        # 1. Leak subtraction/fitting (supporting "Channel A first", "Channel B first", "Simultaneous")
+        def do_sub_A(input_bg):
+            if leak_method == "Average":
+                return subtract_leak_NL(input_bg, leak_tau_min, leak_tau_max, leak_t_min, leak_t_max, tau_step=self.tau_step,
+                                        subpixel=leak_avg_subpixel, taper=leak_avg_taper, A_df=self.A,
+                                        env_threshold=leak_avg_env_thr, tau_linear=leak_tau_linear)
+            else: # Fit
+                res, _ = fit_leak_NL(input_bg, self.A, leak_tau_min, leak_tau_max, leak_t_min, leak_t_max, tau_step=self.tau_step,
+                                     tau_linear=leak_tau_linear)
+                return res
+
+        def do_sub_B(input_bg):
+            if leak_method_B == "Average":
+                return subtract_still_leak_NL(input_bg, leak_tau_min_B, leak_tau_max_B, leak_t_min_B, leak_t_max_B, tau_step=self.tau_step)
+            else: # Fit
+                res, _ = fit_leak_NL(input_bg, self.B, leak_tau_min_B, leak_tau_max_B, leak_t_min_B, leak_t_max_B, tau_step=self.tau_step)
+                return res
+
+        def do_sub_B2(input_bg):
+            if leak_method_B2 == "Average":
+                return subtract_still_leak_NL(input_bg, leak_tau_min_B2, leak_tau_max_B2, leak_t_min_B2, leak_t_max_B2, tau_step=self.tau_step)
+            else: # Fit
+                res, _ = fit_leak_NL(input_bg, self.B, leak_tau_min_B2, leak_tau_max_B2, leak_t_min_B2, leak_t_max_B2, tau_step=self.tau_step)
+                return res
+
+        current_no_bg = self.NL.copy()
+
+        if leak_sub_order == "Channel B first":
+            if apply_leak_B:
+                current_no_bg = do_sub_B(current_no_bg)
+            if apply_leak_A:
+                current_no_bg = do_sub_A(current_no_bg)
+            if apply_leak_B2:
+                current_no_bg = do_sub_B2(current_no_bg)
+
+        elif leak_sub_order == "Simultaneous":
+            leak_A_data = None
+            leak_B_data = None
+            leak_B2_data = None
+
+            if apply_leak_A:
+                res_A = do_sub_A(self.NL.copy())
+                leak_A_data = self.NL.drop(columns='time').values - res_A.drop(columns='time').values
+
+            if apply_leak_B:
+                res_B = do_sub_B(self.NL.copy())
+                leak_B_data = self.NL.drop(columns='time').values - res_B.drop(columns='time').values
+
+            if apply_leak_B2:
+                res_B2 = do_sub_B2(self.NL.copy())
+                leak_B2_data = self.NL.drop(columns='time').values - res_B2.drop(columns='time').values
+
+            current_data = self.NL.drop(columns='time').values
+            if leak_A_data is not None:
+                current_data = current_data - leak_A_data
+            if leak_B_data is not None:
+                current_data = current_data - leak_B_data
+            if leak_B2_data is not None:
+                current_data = current_data - leak_B2_data
+
+            current_no_bg = pd.DataFrame(current_data, columns=self.NL.columns[1:])
+            current_no_bg.insert(0, 'time', self.NL['time'].values)
+
+        else: # Default: "Channel A first"
+            if apply_leak_A:
+                current_no_bg = do_sub_A(current_no_bg)
+            if apply_leak_B:
+                current_no_bg = do_sub_B(current_no_bg)
+            if apply_leak_B2:
+                current_no_bg = do_sub_B2(current_no_bg)
+
+        self.no_bg = current_no_bg
 
         # 2. Time-domain windowing
         t_window_param = (win_w_type, win_tukey_alpha) if win_w_type == 'tukey' else win_w_type
