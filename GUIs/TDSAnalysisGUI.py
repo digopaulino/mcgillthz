@@ -549,6 +549,22 @@ def lorentz_sort_perm(names, values):
     return perm
 
 
+def lorentz_neighbour_bounds(names, values):
+    """
+    Non-overlapping bounds of the Lorentz f0, so that the oscillators cannot change order during the fit: the boundary
+    between two oscillators adjacent in frequency is the midpoint of their f0, and it is the Max of the lower one and the
+    Min of the higher one. Returns {key: (Min or None, Max or None)} (None: lowest/highest oscillator, bound unchanged),
+    or None if two oscillators have the same f0.
+    """
+    idx = {n: i for i, n in enumerate(names)}
+    keys = sorted((n for n in names if n.startswith('Lorentz') and n.endswith('_f0')), key=lambda k: float(values[idx[k]]))
+    f0 = [float(values[idx[k]]) for k in keys]
+    if len(set(f0)) < len(f0):
+        return None
+    mid = [(a + b) / 2 for a, b in zip(f0[:-1], f0[1:])]
+    return {k: (mid[j - 1] if j > 0 else None, mid[j] if j < len(keys) - 1 else None) for j, k in enumerate(keys)}
+
+
 TERM_START_BG = 'background-color: rgba(128, 128, 128, 0.18)'
 
 
@@ -1226,7 +1242,27 @@ def fit_section(Rm, F, show_err):
 
     n_lor = sum(t == 'Lorentz' for t in terms)
     if n_lor >= 2:
-        if st.button("↕ Sort Lorentz terms by f₀", disabled=bool(np.any(bad)),
+        cb1, cb2, _ = st.columns([1, 1, 2])
+        if cb2.button("⇥ Bound f₀ by neighbours", width="stretch",
+                      help="Gives each Lorentz f₀ its own frequency range, so the oscillators cannot change order "
+                           "during the fit: the boundary between two oscillators adjacent in frequency is halfway between "
+                           "their initial f₀, and is the Max of the lower one and the Min of the higher one. The lowest "
+                           "oscillator keeps its Min and the highest keeps its Max."):
+            nb = lorentz_neighbour_bounds([r['key'] for r in table], p0)
+            if nb is None:
+                ss['_toast'] = "⚠️ Two Lorentz terms have the same initial f₀: change one of them first."
+            else:
+                new = [dict(r) for r in table]
+                for r in new:
+                    if r['key'] in nb:
+                        lo, hi = nb[r['key']]
+                        r['Min'] = float(lo) if lo is not None else r['Min']
+                        r['Max'] = float(hi) if hi is not None else r['Max']
+                ss.fit_table = ss['_fit_table_live'] = new
+                ss.pop('fit_editor', None)
+                ss['_toast'] = "Lorentz f₀ ranges set halfway between neighbours: the oscillators cannot change order."
+            st.rerun()
+        if cb1.button("↕ Sort Lorentz terms by f₀", disabled=bool(np.any(bad)), width="stretch",
                      help="Reorders the Lorentz terms so that Lorentz 1 has the lowest initial resonance frequency f₀. "
                           "Each term keeps its own initial value, bounds and Fixed flag, and the fit results shown below "
                           "are reordered with it."):
