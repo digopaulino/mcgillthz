@@ -7,3 +7,6 @@ __pycache__/
 mcgillthz/.DS_Store/*
 tutorials/.DS_Store/*
 GEMINI.md
+
+# 2D THz data is kept locally only, not on GitHub
+tutorials/data/2d/
