@@ -40,7 +40,7 @@ All GUIs are built with Streamlit and live in the *GUIs/* folder. After running 
 
 | GUI | What it does |
 |---|---|
-| `TDSAnalysisGUI` | THz time-domain spectroscopy, in transmission or reflection: FFT, phase correction, transmission/reflection coefficients and response functions (refractive index, conductivity, ...). |
+| `TDSAnalysisGUI` | THz time-domain spectroscopy, in transmission or reflection: FFT, phase correction, transmission/reflection coefficients and response functions (refractive index, conductivity, ...). Reads lock-in `.d2*` files and 2D-THz camera data from both acquisition programs: it tells them apart by the file (`.npz` blocks and csv headers with `Time zero pixel` come from the new program) and asks for a calibration file only for the old program's data. |
 | `TRTSAnalysisGUI` | Time-resolved THz spectroscopy: imports and averages raw pump-probe data, and extracts the photoinduced material response. |
 
 The 2D THz GUIs come in two sets, one for each acquisition program:

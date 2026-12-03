@@ -19,6 +19,7 @@ if parent_dir not in sys.path:
 # --- IMPORT USER PACKAGE ---
 try:
     from mcgillthz.twodim_analysis import THzExp
+    from mcgillthz.thz2d_import import THzExpNew, is_thz2d_file
     from mcgillthz.import_utils import back_sub
     from mcgillthz.fft_utils import get_asym_window
     from mcgillthz.trts_analysis import (get_trts_average_list, find_trts_scan_files, parse_trts_header,
@@ -46,7 +47,9 @@ st.markdown("""
 
 # --- CONSTANTS ---
 CONFIG_NAME = "tds_config.json"
-FMT_CSV = "CSV (2D-THz GUIs)"
+FMT_CSV = "2D-THz camera (CSV, npz)"
+NEW_PROGRAM = "new acquisition program"
+OLD_PROGRAM = "old LabVIEW program"
 FMT_D2 = "d2* (TRTS raw data)"
 SRC_SCANS = "Average the individual scans"
 SRC_AVG = "Average file only"
@@ -261,16 +264,31 @@ def fmt_pm(v, e, digits=4):
 # FILE DISCOVERY AND IMPORT
 # ==========================================
 def list_csv_sets(folder):
-    """Base names with _A, _B and _AB csv files (2D-THz GUI format), and other csv files (calibration candidates)."""
+    """Data sets of the 2D-THz camera in the folder, and the csv files that can be calibration files.
+
+    Data sets: base names with _A, _B and _AB csv files (old LabVIEW program, or 2D scans of the new acquisition
+    program), and the .npz blocks saved by the new program (Save current / autosave), listed with their extension.
+    Calibration candidates: the other csv files, except the new program's own files (its _bg / _leak files and
+    anything with its header), since only the old program's data need a calibration file."""
     try:
         files = os.listdir(folder)
     except OSError:
         return [], []
     bases = sorted({f[:-6] for f in files if f.endswith('_A.csv')
                     if f"{f[:-6]}_B.csv" in files and f"{f[:-6]}_AB.csv" in files})
+    npz = sorted(f for f in files if f.lower().endswith('.npz') and not f.lower().endswith('_scan.npz'))
     channel_files = {f"{b}_{ch}.csv" for b in bases for ch in ('A', 'B', 'AB')}
-    others = sorted(f for f in files if f.lower().endswith('.csv') and f not in channel_files)
-    return bases, others
+    others = sorted(f for f in files if f.lower().endswith('.csv') and f not in channel_files
+                    and not f.endswith(('_bg.csv', '_leak.csv')) and not is_thz2d_file(os.path.join(folder, f)))
+    return bases + npz, others
+
+
+def camera_data_program(folder, name):
+    """Which program wrote a data set of list_csv_sets: NEW_PROGRAM for a .npz block or for csv files whose header has
+    the new program's 'Time zero pixel' field, OLD_PROGRAM otherwise."""
+    if name.lower().endswith('.npz') or is_thz2d_file(os.path.join(folder, f"{name}_AB.csv")):
+        return NEW_PROGRAM
+    return OLD_PROGRAM
 
 
 def list_d2_files(folder):
@@ -285,20 +303,67 @@ def list_d2_files(folder):
     return entries
 
 
-def load_csv_signal(folder, base, channel, calib, max_t_bg):
-    calib_path = None if calib in (None, '(none)') else os.path.join(folder, calib)
-    exp = THzExp(os.path.join(folder, base), calibration_file=calib_path, shift_times=False, verbose=False)
-    df = getattr(exp, channel)
-    t = df['time'].values.astype(float)
-    cols = df.columns[1:]
-    warn = []
-    if len(cols) > 1:
-        warn.append(f"`{base}` has {len(cols)} delay columns; the first one is used.")
-    E = df[cols[0]].values.astype(float)
+def load_npz_signal(folder, name, channel, max_t_bg):
+    """A block saved by the new acquisition program (.npz): time axis, signal and its standard error per channel, already
+    intensity-calibrated by the program."""
+    path = os.path.join(folder, name)
+    with np.load(path, allow_pickle=False) as z:
+        if f"S_{channel}" not in z:
+            raise KeyError(f"{name} has no channel {channel} (it has: {', '.join(k[2:] for k in z.files if k.startswith('S_') and not k.endswith('_sem'))})")
+        t = np.asarray(z[f"t_{channel}_ps"], float)
+        E = np.asarray(z[f"S_{channel}"], float)
+        sem = np.asarray(z[f"S_{channel}_sem"], float) if f"S_{channel}_sem" in z else None
+        cal = str(z["intensity_calibration"]) if "intensity_calibration" in z else ""
+        n_cycles = int(z["n_cycles"]) if "n_cycles" in z else None
+        stage = [float(v) for v in z["stage_mm"]] if "stage_mm" in z else None
+        stamp = str(z["timestamp"]) if "timestamp" in z else ""
     if max_t_bg > t.min():
         E = back_sub(np.array([t, E]), max_t_bg)[1]
-    info = {'File': f"{base}_{channel}.csv", 'Calibration': calib_path and os.path.basename(calib_path) or 'none (pixel × time_cal)',
-            **{k: v for k, v in exp.metadata.items()}}
+    warn = [] if cal else [f"`{name}` was saved without the intensity calibration (none was in use in the acquisition program)."]
+    info = {'File': name, 'Program': NEW_PROGRAM, 'Channel': channel,
+            'Intensity calibration': cal or 'none (not in use when it was measured)',
+            'Cycles': n_cycles, 'Stage positions (mm)': stage, 'Timestamp': stamp}
+    return {'t': t, 'scans': E[None, :], 'sem': sem, 'info': info, 'warnings': warn, 'label': name}
+
+
+def load_csv_signal(folder, base, channel, calib, max_t_bg):
+    """A data set of the 2D-THz camera (see list_csv_sets). The program that wrote it decides how it is read:
+    the new acquisition program's files are already intensity-calibrated and carry their own time axis, so no
+    calibration file is used; the old program's files are divided by the chosen calibration file (THzExp)."""
+    if base.lower().endswith('.npz'):
+        return load_npz_signal(folder, base, channel, max_t_bg)
+    warn = []
+    if camera_data_program(folder, base) == NEW_PROGRAM:
+        exp = THzExpNew(os.path.join(folder, base), zero='header', tau_sign='file', verbose=False)
+        df = getattr(exp, channel)
+        first = round(float(exp.delay_ps[0]), 3) + 0.0             # the first measured delay
+        col = next(c for c in df.columns[1:] if abs(float(c) - first) < 1e-9)
+        n_cols = len(df.columns) - 1
+        if n_cols > 1:
+            warn.append(f"`{base}` is a 2D scan with {n_cols} delays; the first measured one (τ = {first:g} ps) is used.")
+        if calib not in (None, '', '(none)'):
+            warn.append(f"`{base}` comes from the new acquisition program, which already applied the intensity calibration: "
+                        f"the calibration file `{calib}` was not used for it.")
+        info = {'File': f"{base}_{channel}.csv", 'Program': NEW_PROGRAM,
+                'Intensity calibration': exp.header.get('Intensity calibration', 'none (not in use when it was measured)'),
+                'Leaked background': exp.background_note, **{k: v for k, v in exp.metadata.items()}}
+    else:
+        calib_path = None if calib in (None, '', '(none)') else os.path.join(folder, calib)
+        exp = THzExp(os.path.join(folder, base), calibration_file=calib_path, shift_times=False, verbose=False)
+        df = getattr(exp, channel)
+        col = df.columns[1]
+        if len(df.columns) > 2:
+            warn.append(f"`{base}` has {len(df.columns) - 1} delay columns; the first one is used.")
+        if calib_path is None:
+            warn.append(f"`{base}` comes from the old LabVIEW program and no calibration file was chosen: "
+                        "its time axis is pixel × time_cal and the pixel response is not corrected.")
+        info = {'File': f"{base}_{channel}.csv", 'Program': OLD_PROGRAM,
+                'Calibration': calib_path and os.path.basename(calib_path) or 'none (pixel × time_cal)',
+                **{k: v for k, v in exp.metadata.items()}}
+    t = df['time'].values.astype(float)
+    E = df[col].values.astype(float)
+    if max_t_bg > t.min():
+        E = back_sub(np.array([t, E]), max_t_bg)[1]
     return {'t': t, 'scans': E[None, :], 'info': info, 'warnings': warn, 'label': base}
 
 
@@ -356,11 +421,17 @@ def align_signals(ref, samp):
         msgs.append(f"Reference ({len(tr)} pts, {tr[0]:.3g}–{tr[-1]:.3g} ps) and sample ({len(ts)} pts, {ts[0]:.3g}–{ts[-1]:.3g} ps) "
                     f"have different time axes: both put on a common grid of {len(t)} points (zero-padded outside their ranges).")
     for d in (ref, samp):
+        d['t_orig'] = d['t']
         d['scans'] = np.array([np.interp(t, d['t'], s, left=0.0, right=0.0) for s in d['scans']])
         d['t'] = t
         d['E'] = d['scans'].mean(axis=0)
         n = len(d['scans'])
-        d['E_err'] = d['scans'].std(axis=0, ddof=1) / np.sqrt(n) if n > 1 else np.zeros(len(t))
+        if n > 1:
+            d['E_err'] = d['scans'].std(axis=0, ddof=1) / np.sqrt(n)
+        elif d.get('sem') is not None:      # .npz block of the new program: its own standard error
+            d['E_err'] = np.interp(t, d['t_orig'], d['sem'], left=0.0, right=0.0)
+        else:
+            d['E_err'] = np.zeros(len(t))
     return t, msgs
 
 
@@ -641,7 +712,7 @@ if folder and os.path.isdir(folder):
     if ss.imp_format == FMT_CSV:
         bases, others = list_csv_sets(folder)
         if not bases:
-            st.sidebar.warning("No `NAME_A.csv` / `NAME_B.csv` / `NAME_AB.csv` sets in this folder.")
+            st.sidebar.warning("No `NAME_A.csv` / `NAME_B.csv` / `NAME_AB.csv` sets or `.npz` blocks in this folder.")
         else:
             guess_ref = next((i for i, b in enumerate(bases) if 'ref' in b.lower()), 0)
             guess_samp = next((i for i, b in enumerate(bases) if i != guess_ref), 0)
@@ -651,12 +722,23 @@ if folder and os.path.isdir(folder):
                 put('imp_samp_csv', bases[guess_samp])
             ref_choice = W(st.sidebar.selectbox, "Reference", bases, key='imp_ref_csv')
             samp_choice = W(st.sidebar.selectbox, "Sample", bases, key='imp_samp_csv')
-            cal_opts = ['(none)'] + others
-            if ss.imp_calib not in cal_opts:
-                put('imp_calib', next((o for o in others if 'calib' in o.lower()), '(none)'))
+            progs = {r: camera_data_program(folder, r) for r in dict.fromkeys([ref_choice, samp_choice])}
+            st.sidebar.caption("Taken with the " + ("; ".join(f"{r}: {p}" for r, p in progs.items()) if len(set(progs.values())) > 1
+                                                    else f"{next(iter(progs.values()))}")
+                               + ". " + ("The new program's data are already intensity-calibrated: no calibration file is used for them."
+                                         if NEW_PROGRAM in progs.values() else ""))
+            needs_calib = OLD_PROGRAM in progs.values()
             c1, c2 = st.sidebar.columns(2)
-            W(c1.selectbox, "Calibration file", cal_opts, key='imp_calib',
-              help="Calibrated time axis and pixel response, as used by the 2D-THz GUIs (THzExp).")
+            if needs_calib:
+                cal_opts = ['(none)'] + others
+                if ss.imp_calib not in cal_opts:
+                    put('imp_calib', next((o for o in others if 'calib' in o.lower()), '(none)'))
+                W(c1.selectbox, "Calibration file", cal_opts, key='imp_calib',
+                  help="Calibrated time axis and pixel response of the old LabVIEW program's data (THzExp). "
+                       "Only used for the data sets taken with the old program.")
+            else:
+                c1.text_input("Calibration file", value="not needed", disabled=True,
+                              help="Data of the new acquisition program are calibrated when they are measured.")
             W(c2.selectbox, "Channel", ['AB', 'A', 'B', 'NL'], key='imp_csv_channel',
               help="AB: both pulses (largest signal). A or B: a single pulse. NL = AB − A − B.")
     else:
@@ -686,8 +768,9 @@ elif folder:
 if st.sidebar.button("📥 Load data", type="primary", width="stretch", disabled=ref_choice is None):
     try:
         if ss.imp_format == FMT_CSV:
-            ref = load_csv_signal(folder, ref_choice, ss.imp_csv_channel, ss.imp_calib, float(ss.imp_max_t_bg))
-            samp = load_csv_signal(folder, samp_choice, ss.imp_csv_channel, ss.imp_calib, float(ss.imp_max_t_bg))
+            calib = ss.imp_calib if needs_calib else None
+            ref = load_csv_signal(folder, ref_choice, ss.imp_csv_channel, calib, float(ss.imp_max_t_bg))
+            samp = load_csv_signal(folder, samp_choice, ss.imp_csv_channel, calib, float(ss.imp_max_t_bg))
         else:
             by_name = {e['file']: e for e in d2_entries}
             args = (d2_entries, ss.imp_d2_source, ss.imp_d2_signal, ss.imp_ref_sign, float(ss.imp_max_t_bg))
