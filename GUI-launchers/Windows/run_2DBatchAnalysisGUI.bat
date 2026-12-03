@@ -1,16 +1,16 @@
 @echo off
-:: Launches the 2D THz Batch Analysis GUI inside the "thz" conda environment.
+:: Launches the 2D THz Batch Analysis GUI for data from the new acquisition program inside the "thz" conda environment.
 :: If that environment doesn't exist yet, double-click install_thz_env.bat
 :: (in the main mcgillthz folder) once first.
 setlocal
-title 2D THz Batch Analysis GUI
+title 2D THz Batch Analysis GUI (new acquisition program)
 
 call "%~dp0_conda_env.bat" activate
 if errorlevel 1 goto :end_pause
 
 cd /d "%~dp0..\..\GUIs"
-echo Starting 2D THz Batch Analysis GUI...
-streamlit run 2DBatchAnalysisGUI.py
+echo Starting 2D THz Batch Analysis GUI (new acquisition program)...
+streamlit run 2D_new\2DBatchAnalysisGUI.py
 
 if errorlevel 1 (
     echo.

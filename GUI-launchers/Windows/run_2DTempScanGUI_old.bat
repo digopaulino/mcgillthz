@@ -1,21 +1,21 @@
 @echo off
-:: Launches the 2D THz Calibration GUI inside the "thz" conda environment.
+:: Launches the 2D THz Temperature Scan GUI for old (LabVIEW) data inside the "thz" conda environment.
 :: If that environment doesn't exist yet, double-click install_thz_env.bat
 :: (in the main mcgillthz folder) once first.
 setlocal
-title 2D THz Calibration GUI
+title 2D THz Temperature Scan GUI (old LabVIEW data)
 
 call "%~dp0_conda_env.bat" activate
 if errorlevel 1 goto :end_pause
 
 cd /d "%~dp0..\..\GUIs"
-echo Starting 2D THz Calibration GUI...
-streamlit run 2DCalibrationGUI.py
+echo Starting 2D THz Temperature Scan GUI (old LabVIEW data)...
+streamlit run 2D_old\2DTempScanGUI.py
 
 if errorlevel 1 (
     echo.
     echo =======================================================================
-    echo ERROR: The 2D THz Calibration GUI crashed or failed to start.
+    echo ERROR: The 2D THz Temperature Scan GUI crashed or failed to start.
     echo =======================================================================
     echo Scroll up to see the error message. If a package is missing, run
     echo install_thz_env.bat in the main mcgillthz folder to fix it.

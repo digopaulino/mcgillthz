@@ -14,43 +14,34 @@ import matplotlib.pyplot as plt
 
 # --- DYNAMIC PATH RESOLUTION ---
 current_dir = os.path.dirname(os.path.abspath(__file__))
-parent_dir = os.path.dirname(current_dir)
+parent_dir = os.path.dirname(os.path.dirname(current_dir))  # GUIs/2D_old/ -> repository root
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
 # --- IMPORT USER PACKAGE ---
 try:
     from mcgillthz.twodim_analysis import THzExp, subtract_leak_NL, fit_leak_NL, window_2d, apply_2d_gaussian_filter
-    from mcgillthz.fft_utils import do_fft_all_taus, do_fft
-    from mcgillthz.tds_analysis import get_T_tds
+    from mcgillthz.fft_utils import do_fft_all_taus
 except ImportError as e:
     st.error(f"Import Error: {e}\nEnsure your folder structure matches: parent/mcgillthz/ and parent/GUIs/")
     st.stop()
 
 # --- PAGE CONFIGURATION ---
-st.set_page_config(page_title="Temperature Scan Comparison", layout="wide")
-st.title("2D THz Temperature Scan Comparison")
-st.markdown("Batch process and compare temperature-dependent 2D THz scans.")
+st.set_page_config(page_title="Field Scan Comparison", layout="wide")
+st.title("2D THz Field Scan Comparison")
+st.markdown("Batch process and compare field-dependent 2D THz scans.")
 
 # --- STATE MANAGEMENT ---
-if 'temp_scans' not in st.session_state:
-    st.session_state.temp_scans = {}  
+if 'field_scans' not in st.session_state:
+    st.session_state.field_scans = {}  
 if 'imported_bases' not in st.session_state:
     st.session_state.imported_bases = []
-if 'sorted_temps' not in st.session_state:
-    st.session_state.sorted_temps = []
+if 'field_configs' not in st.session_state:
+    st.session_state.field_configs = {} # base -> {'field_A': 100.0, 'field_B': 100.0}
 if 'config_loaded' not in st.session_state:
     st.session_state.config_loaded = {}
 if 'global_fft_max' not in st.session_state:
     st.session_state.global_fft_max = 1.0
-
-# Linear Spectroscopy states
-if 'linear_refs' not in st.session_state:
-    st.session_state.linear_refs = {}  # {name: scan_object}
-if 'dataset_ref_map' not in st.session_state:
-    st.session_state.dataset_ref_map = {}  # {temp: ref_name}
-if 'absorption_results' not in st.session_state:
-    st.session_state.absorption_results = {}  # {temp: {freq, alpha_A, alpha_B}}
 
 # Trend extraction states
 if 'trend_freq_manual' not in st.session_state:
@@ -88,31 +79,12 @@ print("|".join(file_paths))
         return output.split("|")
     return []
 
-def select_file(title="Select File"):
-    script = f"""
-import tkinter as tk
-from tkinter import filedialog
-root = tk.Tk()
-root.attributes('-topmost', True)
-root.withdraw()
-file_path = filedialog.askopenfilename(title="{title}", filetypes=[("CSV Files", "*.csv"), ("All Files", "*.*")])
-print(file_path)
-"""
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
-    return result.stdout.strip()
-
 def extract_basenames(file_paths):
     basenames = set()
     for p in file_paths:
         base = p.replace('_AB.csv', '').replace('_A.csv', '').replace('_B.csv', '').replace('_NL.csv', '')
         basenames.add(base)
-    return list(basenames)
-
-def extract_temperature(filename):
-    match = re.search(r'(\d+(?:\.\d+)?)\s*K', filename, re.IGNORECASE)
-    if match:
-        return float(match.group(1))
-    return None
+    return sorted(list(basenames))
 
 def get_plotly_cmap(cmap_name):
     cmap_lower = cmap_name.lower()
@@ -388,7 +360,7 @@ def get_2d_projections(scan, value_to_plot, norm_method='None'):
     return freq_t_pos, proj_probe, proj_exc
 
 # --- LAYOUT: TABS ---
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["1. Import & Raw Data", "2. Individual Temp Viewer", "3. Cross section overlays", "4. Gaussian Filter Analysis", "5. Linear Spectroscopy"])
+tab1, tab2, tab3, tab4 = st.tabs(["1. Import & Raw Data", "2. Individual Field Viewer", "3. Cross section overlays", "4. Gaussian Filter Analysis"])
 
 # ==========================================
 # TAB 1: Import & Raw Data
@@ -406,6 +378,9 @@ with tab1:
                 else:
                     st.session_state.imported_bases = bases
                     st.session_state.folder_path = os.path.dirname(bases[0])
+                    for b in bases:
+                        if b not in st.session_state.field_configs:
+                            st.session_state.field_configs[b] = {'field_A': 100.0, 'field_B': 100.0}
                     st.rerun()
 
     with col_path:
@@ -413,11 +388,24 @@ with tab1:
 
     if st.session_state.imported_bases:
         st.divider()
-        st.subheader("2. Process All Data")
+        st.subheader("2. Define Field Percentages")
+        st.info("Specify the percentage of the A and B incoming fields for each imported file.")
+        
+        with st.form("field_params_form"):
+            for base in st.session_state.imported_bases:
+                c1, c2, c3 = st.columns([4, 1, 1])
+                c1.text(os.path.basename(base))
+                st.session_state.field_configs[base]['field_A'] = c2.number_input("% A", value=st.session_state.field_configs[base]['field_A'], step=1.0, key=f"a_{base}", label_visibility="collapsed")
+                st.session_state.field_configs[base]['field_B'] = c3.number_input("% B", value=st.session_state.field_configs[base]['field_B'], step=1.0, key=f"b_{base}", label_visibility="collapsed")
+            
+            submit_fields = st.form_submit_button("✅ Confirm Field Values", type="secondary", width="stretch")
+
+        st.divider()
         if st.button("🚀 Process and Load All Data", type="primary", width="stretch"):
             folder_path = st.session_state.folder_path
             calib_path = os.path.join(folder_path, "calibration.csv")
             config_path = os.path.join(folder_path, "analysis_config.json")
+            has_calib = os.path.exists(calib_path)
             
             # Default parameters
             defaults = {
@@ -445,18 +433,23 @@ with tab1:
                 st.session_state.config_loaded = cfg
             else:
                 st.warning("No `analysis_config.json` found. Using fallback defaults.")
-                cfg = defaults; st.session_state.config_loaded = cfg
+                cfg = defaults
+                st.session_state.config_loaded = cfg
 
-            temp_dict = {}
+            field_dict = {}
             global_max_fft = 0.0
-            progress = st.progress(0); status = st.empty()
+            progress = st.progress(0)
+            status = st.empty()
+            
             w_type_fft = ('tukey', 0.5) if cfg.get('fft_window_type') == 'tukey (alpha=0.5)' else cfg.get('fft_window_type', 'hann')
             use_calib = cfg.get('apply_calibration', True) and os.path.exists(calib_path)
 
             for idx, base in enumerate(st.session_state.imported_bases):
-                T = extract_temperature(os.path.basename(base))
-                if T is None: T = float(idx)
-                status.text(f"Processing: {os.path.basename(base)} ({T} K)...")
+                fA = st.session_state.field_configs[base]['field_A']
+                fB = st.session_state.field_configs[base]['field_B']
+                key = (fA, fB)
+                
+                status.text(f"Processing: {os.path.basename(base)} (A:{fA}%, B:{fB}%)...")
                 try:
                     scan = THzExp(base, calibration_file=calib_path if use_calib else None, shift_times=True, verbose=False)
                     
@@ -553,7 +546,7 @@ with tab1:
                     fft_B_win_amp, fft_B_win_phase = do_fft_all_taus(scan.B, window=t_win, min_time=cfg['win_min_time'], max_time=cfg['win_max_time'], pad_power2=pad_p2)
                     fft_B_win_comp = fft_B_win_amp.iloc[:, 1:].values * np.exp(-1J * fft_B_win_phase.iloc[:, 1:].values)
                     scan.fft_B_avg = fft_B_win_comp.mean(axis=1)
-                    
+
                     # --- BATCH GAUSSIAN FILTER PRE-COMPUTE ---
                     if all(k in cfg for k in ['gauss_center_t', 'gauss_center_tau', 'gauss_fwhm_t', 'gauss_fwhm_tau']):
                         try:
@@ -566,48 +559,59 @@ with tab1:
                             scan.fft_B_avg_t7 = scan.fft_B_avg
                         except Exception as fe: st.warning(f"Gaussian filter failed for {os.path.basename(base)}: {fe}")
 
-                    temp_dict[T] = scan
-                except Exception as e: st.error(f"Error processing {os.path.basename(base)}: {e}")
+
+                    field_dict[key] = scan
+                except Exception as e:
+                    st.error(f"Error processing {os.path.basename(base)}: {e}")
+            
                 progress.progress((idx + 1) / len(st.session_state.imported_bases))
                 
+            status.text("All datasets imported successfully!")
             st.session_state.global_fft_max = float(global_max_fft)
-            st.session_state.temp_scans = temp_dict
-            st.session_state.sorted_temps = sorted(list(temp_dict.keys()))
+            st.session_state.field_scans = field_dict
+            st.session_state.sorted_field_keys = sorted(list(field_dict.keys()))
             st.rerun()
 
-    if st.session_state.sorted_temps:
+    if 'sorted_field_keys' in st.session_state and st.session_state.sorted_field_keys:
         st.divider()
-        c_sel, c_vmax_lin, c_vmax_nl = st.columns([2.5, 1, 1])
-        selected_raw_temp = c_sel.select_slider("Inspect Raw Dataset (T):", options=st.session_state.sorted_temps, key="tab1_slider")
+        c_sel, c_vlin_min, c_vlin_max, c_vnl_min, c_vnl_max = st.columns([1.5, 1, 1, 1, 1])
+        field_labels = [f"A:{k[0]}%, B:{k[1]}%" for k in st.session_state.sorted_field_keys]
+        selected_label = c_sel.select_slider("Inspect Raw Dataset (Fields):", options=field_labels, key="tab1_field_slider")
         
-        vmax_lin = c_vmax_lin.number_input("vmax (A/B/AB)", value=5.0, step=0.1, format="%.2f", key="tab1_vmax_lin")
-        vmin_lin = -vmax_lin
-        vmax_nl = c_vmax_nl.number_input("vmax (NL)", value=0.05, step=0.005, format="%.3f", key="tab1_vmax_nl")
-        vmin_nl = -vmax_nl
+        vmin_lin = c_vlin_min.number_input("vmin (A/B/AB)", value=-0.1, step=0.01, format="%.4f", key="tab1_vmin_lin")
+        vmax_lin = c_vlin_max.number_input("vmax (A/B/AB)", value=0.1, step=0.01, format="%.4f", key="tab1_vmax_lin")
+        vmin_nl = c_vnl_min.number_input("vmin (NL)", value=-0.01, step=0.001, format="%.4f", key="tab1_vmin_nl")
+        vmax_nl = c_vnl_max.number_input("vmax (NL)", value=0.01, step=0.001, format="%.4f", key="tab1_vmax_nl")
 
-        scan_to_plot = st.session_state.temp_scans[selected_raw_temp]
-        fig = plotly_2x2_grid(scan_to_plot, title=f"Raw Data: {selected_raw_temp} K", vmin_linear=vmin_lin, vmax_linear=vmax_lin, vmin_nl=vmin_nl, vmax_nl=vmax_nl)
+        selected_key = st.session_state.sorted_field_keys[field_labels.index(selected_label)]
+        
+        scan_to_plot = st.session_state.field_scans[selected_key]
+        fig = plotly_2x2_grid(scan_to_plot, title=f"Raw Data: {selected_label}", vmin_linear=vmin_lin, vmax_linear=vmax_lin, vmin_nl=vmin_nl, vmax_nl=vmax_nl)
         st.plotly_chart(fig, width="stretch")
 
-        leak_keys = list(st.session_state.sorted_temps)
-        leak_df = leak_coef_table(leak_keys, st.session_state.temp_scans, [f"{k} K" for k in st.session_state.sorted_temps])
+        leak_keys = list(st.session_state.sorted_field_keys)
+        leak_df = leak_coef_table(leak_keys, st.session_state.field_scans, [f"A:{k[0]}%, B:{k[1]}%" for k in st.session_state.sorted_field_keys])
         if not leak_df.empty:
             st.subheader("Channel A leak coefficient vs scan")
-            leak_keys_x = [k for k in leak_keys if getattr(st.session_state.temp_scans[k], 'leak_A_coef', None)]
-            st.plotly_chart(plotly_leak_coef_trend(leak_df, leak_keys_x, "Temperature (K)"), width="stretch", key="tab1_leak_coef_trend")
+            leak_keys_x = [k for k in leak_keys if getattr(st.session_state.field_scans[k], 'leak_A_coef', None)]
+            st.plotly_chart(plotly_leak_coef_trend(leak_df, leak_df['Scan'], "Fields (A, B)"), width="stretch", key="tab1_leak_coef_trend")
             st.dataframe(leak_df, width="stretch", hide_index=True)
             st.download_button("💾 Save leak coefficients as CSV", leak_df.to_csv(index=False), "leak_A_coefficients.csv", "text/csv", key="tab1_leak_coef_csv")
 
 # ==========================================
-# TAB 2: Individual Temperature Viewer
+# TAB 2: Individual Field Viewer
 # ==========================================
 with tab2:
-    if not st.session_state.sorted_temps:
+    if 'sorted_field_keys' not in st.session_state or not st.session_state.sorted_field_keys:
         st.info("Import data in Tab 1 to proceed.")
     else:
         st.header("Individual Scan Viewer")
+        
         c_field, c_plotval, c_cmap, c_log, c_norm = st.columns([2, 1.5, 1.5, 0.8, 1.2])
-        selected_temp = c_field.select_slider("Select Temp:", options=st.session_state.sorted_temps, key='tab2_slider')
+        field_labels = [f"A:{k[0]}%, B:{k[1]}%" for k in st.session_state.sorted_field_keys]
+        selected_label = c_field.select_slider("Select Fields:", options=field_labels, key='tab2_field_slider')
+        selected_key = st.session_state.sorted_field_keys[field_labels.index(selected_label)]
+        
         val_to_plot = c_plotval.selectbox("Plot Value", options=['Amplitude', 'Real', 'Imaginary', 'Phase'], key="tab2_vtoplot")
         cmap_opts = ['magma', 'jet', 'viridis', 'cividis', 'inferno', 'blackbody', 'bwr', 'icefire']
         default_cmap = 'bwr' if val_to_plot in ['Real', 'Imaginary'] else 'icefire' if val_to_plot == 'Phase' else 'magma'
@@ -615,7 +619,9 @@ with tab2:
         log_scale = c_log.checkbox("Log Scale", value=False, key="tab2_log")
         norm_method_t2 = c_norm.selectbox("Normalization", options=['None', 'B-pulse FFT', 'B-pulse Power'], key="tab2_norm")
         
-        st.divider(); scan = st.session_state.temp_scans[selected_temp]
+        st.divider()
+        scan = st.session_state.field_scans[selected_key]
+        
         c_xfreq, c_yfreq, c_xtime, c_ytime = st.columns(4)
         max_p_freq = c_xfreq.number_input("Max Probe Freq (THz)", value=3.0, step=0.5, key="tab2_px")
         max_e_freq = c_yfreq.number_input("Max Excitation Freq (THz)", value=float(scan.freq_tau.max()), step=0.5, key="tab2_ex")
@@ -623,97 +629,158 @@ with tab2:
         max_tt_time = c_ytime.number_input("Max Probe Time (ps)", value=float(st.session_state.config_loaded['win_max_time']), step=0.5, key="tab2_maxt")
 
         z_2d = get_2d_plot_data(scan, val_to_plot, log_scale, norm_method=norm_method_t2)
-        v2_max = float(np.nanmax(np.abs(z_2d))); v2_min = -v2_max if (val_to_plot in['Real', 'Imaginary', 'Phase'] and not log_scale) else float(np.nanmin(z_2d))
+        max_2d = float(np.nanmax(np.abs(z_2d))) if not np.isnan(np.nanmax(z_2d)) else 1.0
+        min_2d_def = -max_2d if (val_to_plot in['Real', 'Imaginary', 'Phase'] and not log_scale) else float(np.nanmin(z_2d))
+        
         z_tf = get_tf_plot_data(scan, val_to_plot, log_scale, norm_method=norm_method_t2)
-        vt_max = float(np.nanmax(np.abs(z_tf))); vt_min = -vt_max if (val_to_plot in['Real', 'Imaginary', 'Phase'] and not log_scale) else float(np.nanmin(z_tf))
-        z_tt = scan.windowed.drop(columns='time').values.T; vtt_max = float(np.nanmax(np.abs(z_tt)))
+        max_tf = float(np.nanmax(np.abs(z_tf))) if not np.isnan(np.nanmax(z_tf)) else 1.0
+        min_tf_def = -max_tf if (val_to_plot in['Real', 'Imaginary', 'Phase'] and not log_scale) else float(np.nanmin(z_tf))
+
+        z_tt = scan.windowed.drop(columns='time').values.T
+        max_tt = float(np.nanmax(np.abs(z_tt))) if not np.isnan(np.nanmax(z_tt)) else 1.0
 
         c_p1, c_s1 = st.columns([8.5, 1.5])
         with c_s1:
             st.markdown("<br><br>", unsafe_allow_html=True)
-            uv2_max = st.number_input("vmax", value=v2_max, step=0.1, key="t2_v2max")
-            uv2_min = st.number_input("vmin", value=v2_min, step=0.1, key="t2_v2min")
+            v2_max = st.number_input("vmax", value=max_2d, step=0.1, key="t2_v2max")
+            v2_min = st.number_input("vmin", value=min_2d_def, step=0.1, key="t2_v2min")
         with c_p1:
-            fig2d = go.Figure(data=go.Heatmap(z=z_2d, x=scan.freq_t, y=scan.freq_tau, colorscale=get_plotly_cmap(cmap_2d), zmin=uv2_min, zmax=uv2_max))
-            fig2d.update_layout(title=f"2D Map ({selected_temp} K)", xaxis_title="ν_t", yaxis_title="ν_τ", height=500, template="plotly_white")
-            fig2d.update_xaxes(range=[0, max_p_freq]); fig2d.update_yaxes(range=[-max_e_freq, max_e_freq]); st.plotly_chart(fig2d, width="stretch")
+            fig2d = go.Figure(data=go.Heatmap(z=z_2d, x=scan.freq_t, y=scan.freq_tau, colorscale=get_plotly_cmap(cmap_2d), zmin=v2_min, zmax=v2_max))
+            line_kws = dict(color='white', dash='dash', width=1.5)
+            fig2d.add_hline(y=0, line=line_kws)
+            fig2d.add_trace(go.Scatter(x=[0, 10], y=[0, 10], mode='lines', line=line_kws, hoverinfo='skip', showlegend=False))
+            fig2d.add_trace(go.Scatter(x=[0, 10], y=[0, -10], mode='lines', line=line_kws, hoverinfo='skip', showlegend=False))
+            fig2d.update_layout(title=f"2D Frequency-Frequency Map ({selected_label})", xaxis_title="Probe frequency ν_t (THz)", yaxis_title="Excitation frequency ν_τ (THz)", height=500, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
+            fig2d.update_xaxes(range=[0, max_p_freq]); fig2d.update_yaxes(range=[-max_e_freq, max_e_freq])
+            st.plotly_chart(fig2d, width="stretch")
             
         c_p2, c_p3, c_s2 = st.columns([4.5, 4.5, 1])
         with c_s2:
             st.markdown("<br><br>", unsafe_allow_html=True)
-            uvt_max = st.number_input("vmax (TF)", value=vt_max, step=0.1, key="t3_vtmax")
-            uvt_min = st.number_input("vmin (TF)", value=vt_min, step=0.1, key="t3_vtmin")
-            uvtt_max = st.number_input("vmax (TT)", value=vtt_max, step=0.1, key="t2_vttmax")
+            vt_max = st.number_input("vmax (TF)", value=max_tf, step=0.1, key="t3_vtmax")
+            vt_min = st.number_input("vmin (TF)", value=min_tf_def, step=0.1, key="t3_vtmin")
+            vtt_max = st.number_input("vmax (TT)", value=max_tt, step=0.1, key="t2_vttmax")
         with c_p2:
-            figtt = go.Figure(data=go.Heatmap(z=z_tt, x=scan.windowed['time'].values, y=scan.windowed.columns[1:].astype(float), colorscale=get_plotly_cmap('bwr'), zmin=-uvtt_max, zmax=uvtt_max))
-            figtt.update_layout(title="Time-Time Map", xaxis_title="t", yaxis_title="τ", height=500, template="plotly_white")
-            figtt.update_xaxes(range=[min_tt_time, max_tt_time]); st.plotly_chart(figtt, width="stretch")
+            figtt = go.Figure(data=go.Heatmap(z=z_tt, x=scan.windowed['time'].values, y=scan.windowed.columns[1:].astype(float), colorscale=get_plotly_cmap('bwr'), zmin=-vtt_max, zmax=vtt_max))
+            figtt.update_layout(title=f"Time-Time Map ({selected_label})", xaxis_title="Probe time t (ps)", yaxis_title="Excitation delay τ (ps)", height=500, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
+            figtt.update_xaxes(range=[min_tt_time, max_tt_time])
+            st.plotly_chart(figtt, width="stretch")
         with c_p3:
-            figtf = go.Figure(data=go.Heatmap(z=z_tf, x=scan.ft_1d_df['freq'].values, y=scan.ft_1d_df.columns[1:].astype(float), colorscale=get_plotly_cmap(cmap_2d), zmin=uvt_min, zmax=uvt_max))
-            figtf.update_layout(title="Time-Frequency Map", xaxis_title="ν_t", yaxis_title="τ", height=500, template="plotly_white")
-            figtf.update_xaxes(range=[0, max_p_freq]); st.plotly_chart(figtf, width="stretch")
+            figtf = go.Figure(data=go.Heatmap(z=z_tf, x=scan.ft_1d_df['freq'].values, y=scan.ft_1d_df.columns[1:].astype(float), colorscale=get_plotly_cmap(cmap_2d), zmin=vt_min, zmax=vt_max))
+            figtf.update_layout(title=f"Time-Frequency Map ({selected_label})", xaxis_title="Probe frequency ν_t (THz)", yaxis_title="Excitation delay τ (ps)", height=500, template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
+            figtf.update_xaxes(range=[0, max_p_freq])
+            st.plotly_chart(figtf, width="stretch")
             
-        st.divider(); st.subheader("1D Time-Domain & Spectra")
-        c_tau, c_fmax = st.columns([3, 1]); taus = scan.A.columns[1:].astype(float)
-        sel_tau = c_tau.select_slider("Delay τ (ps)", options=taus, value=taus[0], key='tab2_tau')
+        st.divider()
+        st.subheader("1D Time-Domain & Spectra")
+        c_tau, c_fmax = st.columns([3, 1])
+        taus = scan.A.columns[1:].astype(float)
+        sel_tau = c_tau.select_slider("Excitation Delay τ (ps)", options=taus, value=taus[0], key='tab2_tau')
         fixed_fft_max = c_fmax.number_input("Max 1D FFT Amplitude", value=st.session_state.global_fft_max, step=0.1)
-        available_taus = scan.A.columns[1:].astype(float); idx_m = np.argmin(np.abs(available_taus - sel_tau)); col_match = scan.A.columns[1 + idx_m]
+
+        # Robust column matching: Find the nearest available delay column
+        available_taus = scan.A.columns[1:].astype(float)
+        diffs = np.abs(available_taus - sel_tau)
+        idx_m = np.argmin(diffs)
+        col_match = scan.A.columns[1 + idx_m]
+
         tr_tb, tr_fb = get_spectrum_traces(np.array([scan.B['time'], scan.B[col_match]]), np.array([scan.fft_B['freq'], scan.fft_B[col_match]]), 'blue', 'B')
         tr_ta, tr_fa = get_spectrum_traces(np.array([scan.A['time'], scan.A[col_match]]), np.array([scan.fft_A['freq'], scan.fft_A[col_match]]), 'red', 'A')
+        
         fig_1d = make_subplots(rows=1, cols=2, subplot_titles=[f"Time Domain (τ = {sel_tau} ps)", f"Spectrum (τ = {sel_tau} ps)"])
-        fig_1d.add_trace(tr_tb, row=1, col=1); fig_1d.add_trace(tr_fb, row=1, col=2); fig_1d.add_trace(tr_ta, row=1, col=1); fig_1d.add_trace(tr_fa, row=1, col=2)
-        fig_1d.update_xaxes(title_text="ps", row=1, col=1); fig_1d.update_xaxes(title_text="THz", range=[0, max_p_freq], row=1, col=2)
-        fig_1d.update_yaxes(range=[0, fixed_fft_max] if not log_scale else [np.log10(fixed_fft_max*1e-4), np.log10(fixed_fft_max)], type="log" if log_scale else "linear", row=1, col=2)
-        fig_1d.update_layout(height=450, hovermode="x unified", template="plotly_white"); st.plotly_chart(fig_1d, width="stretch")
+        fig_1d.add_trace(tr_tb, row=1, col=1); fig_1d.add_trace(tr_fb, row=1, col=2)
+        fig_1d.add_trace(tr_ta, row=1, col=1); fig_1d.add_trace(tr_fa, row=1, col=2)
+        fig_1d.update_xaxes(title_text="Time (ps)", row=1, col=1)
+        fig_1d.update_yaxes(title_text="Electric Field (a.u.)", row=1, col=1)
+        fig_1d.update_xaxes(title_text="Frequency (THz)", range=[0, max_p_freq], row=1, col=2)
+        
+        if log_scale:
+            fig_1d.update_yaxes(title_text="FFT Amplitude", type="log", range=[np.log10(fixed_fft_max*1e-4), np.log10(fixed_fft_max)], row=1, col=2)
+        else:
+            fig_1d.update_yaxes(title_text="FFT Amplitude", range=[0, fixed_fft_max], row=1, col=2)
+        fig_1d.update_layout(height=450, hovermode="x unified", template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
+        st.plotly_chart(fig_1d, width="stretch")
 
 # ==========================================
 # TAB 3: Cross section overlays
 # ==========================================
 with tab3:
-    if not st.session_state.sorted_temps:
+    if 'sorted_field_keys' not in st.session_state or not st.session_state.sorted_field_keys:
         st.info("Import data in Tab 1 to proceed.")
     else:
-        st.header("Temperature Dependency Overlays")
+        st.header("Field Dependency Overlays")
+        
         st.subheader("Global Plotting Parameters")
         c_p1, c_p2, c_p3, c_p4, c_p5 = st.columns([1.5, 1, 1, 1.2, 1])
-        overlay_cmap = c_p1.selectbox("Overlay Colormap", options=['magma', 'thermal', 'cividis', 'hot', 'solar', 'sunset', 'agsunset'], index=0)
-        tab3_max_vt = c_p2.number_input("Max ν_t (THz)", value=4.0, step=0.5, key="tab3_max_vt")
-        tab3_max_vtau = c_p3.number_input("Max ν_τ (THz)", value=2.0, step=0.5, key="tab3_max_vtau")
-        norm_method_t3 = c_p4.selectbox("Map Normalization", options=['None', 'B-pulse FFT', 'B-pulse Power'], key="tab3_norm")
+        trend_param = c_p1.selectbox("Trend Variable (X-axis)", ["Field A (%)", "Field B (%)"], key="trend_var")
+        overlay_cmap = c_p2.selectbox("Overlay Colormap", options=['magma', 'thermal', 'cividis', 'hot', 'solar', 'sunset', 'agsunset'], index=0)
+        tab3_max_vt = c_p3.number_input("Max ν_t (THz)", value=4.0, step=0.5, key="tab3_max_vt")
+        tab3_max_vtau = c_p4.number_input("Max ν_τ (THz)", value=2.0, step=0.5, key="tab3_max_vtau")
+        norm_method_t3 = c_p5.selectbox("Map Normalization", options=['None', 'B-pulse FFT', 'B-pulse Power'], key="tab3_norm")
 
-        sorted_keys = st.session_state.sorted_temps
-        field_colors = get_continuous_colors(sorted_keys, overlay_cmap)
+        # Determine plotting order and colors based on selected trend variable
+        sort_idx = 0 if trend_param == "Field A (%)" else 1
+        sorted_keys = sorted(st.session_state.sorted_field_keys, key=lambda x: x[sort_idx])
+        trend_values = [k[sort_idx] for k in sorted_keys]
+        field_colors = get_continuous_colors(trend_values, overlay_cmap)
         
-        st.divider(); st.subheader("1D Spectra Overlay")
-        c_o1, c_o2, c_o3 = st.columns(3); ov_ch = c_o1.selectbox("Channel to Plot", options=['A', 'B', 'AB', 'NL'], key="ov_ch")
-        ref_scan = st.session_state.temp_scans[sorted_keys[0]]; ref_taus = ref_scan.A.columns[1:].astype(float)
-        ov_tau = c_o2.select_slider("Delay τ (ps)", options=ref_taus, value=ref_taus[0], key="ov_tau")
+        st.divider()
+        st.subheader("1D Spectra Overlay")
+        c_o1, c_o2, c_o3 = st.columns(3)
+        ov_ch = c_o1.selectbox("Channel to Plot", options=['A', 'B', 'AB', 'NL'], key="ov_ch")
+        ref_scan = st.session_state.field_scans[sorted_keys[0]]
+        ref_taus = ref_scan.A.columns[1:].astype(float)
+        ov_tau = c_o2.select_slider("Excitation Delay τ (ps)", options=ref_taus, value=ref_taus[0], key="ov_tau")
         ov_log = c_o3.checkbox("Log Scale Y-Axis", value=True, key="ov_log")
         
         fig_ov_1d = go.Figure()
         for i, key in enumerate(sorted_keys):
-            sc = st.session_state.temp_scans[key]; available_taus = sc.A.columns[1:].astype(float); idx_m = np.argmin(np.abs(available_taus - ov_tau)); col_m = sc.A.columns[1 + idx_m]
-            fft_df = getattr(sc, f"fft_{ov_ch}")
-            fig_ov_1d.add_trace(go.Scatter(x=fft_df['freq'], y=fft_df[col_m], name=f"{key} K", mode='lines', line=dict(color=field_colors[i], width=2)))
+            sc = st.session_state.field_scans[key]
+            # Robust column matching
+            available_taus = sc.A.columns[1:].astype(float)
+            idx_m = np.argmin(np.abs(available_taus - ov_tau))
+            col_m = sc.A.columns[1 + idx_m]
             
-        fig_ov_1d.update_xaxes(title_text="THz", range=[0, tab3_max_vt], showspikes=True)
-        fig_ov_1d.update_yaxes(type="log" if ov_log else "linear"); fig_ov_1d.update_layout(height=450, template="plotly_white"); st.plotly_chart(fig_ov_1d, width="stretch")
+            fft_df = getattr(sc, f"fft_{ov_ch}")
+            label = f"A:{key[0]}%, B:{key[1]}%"
+            fig_ov_1d.add_trace(go.Scatter(
+                x=fft_df['freq'], y=fft_df[col_m], name=label, mode='lines',
+                line=dict(color=field_colors[i], width=2),
+                hovertemplate=f"<b>{label}</b><br>Val: %{{y:.4f}}<br>Freq: %{{x:.3f}} THz<extra></extra>"
+            ))
+            
+        fig_ov_1d.update_xaxes(title_text="Frequency (THz)", range=[0, tab3_max_vt], showspikes=True)
+        fig_ov_1d.update_yaxes(title_text="FFT Amplitude (a.u.)", type="log" if ov_log else "linear")
+        fig_ov_1d.update_layout(height=450, hovermode="closest", template="plotly_white", margin=dict(l=0, r=0, t=30, b=0))
+        st.plotly_chart(fig_ov_1d, width="stretch")
 
+        # --- EXPORT DATA (1D Spectra) ---
         export_df = pd.DataFrame({'Frequency (THz)': ref_scan.fft_A['freq']})
         for i, key in enumerate(sorted_keys):
-            sc = st.session_state.temp_scans[key]; available_taus = sc.A.columns[1:].astype(float); idx_m = np.argmin(np.abs(available_taus - ov_tau)); col_m = sc.A.columns[1 + idx_m]
-            export_df[f"{key}K"] = getattr(sc, f"fft_{ov_ch}")[col_m]
-        csv_spec = export_df.to_csv(index=False); c1, c2, _ = st.columns([1.2, 1.2, 4])
-        c1.download_button("💾 Save as CSV", csv_spec, "Spectra.csv", "text/csv")
-        with c2: 
-            with st.popover("📋 Copy Data"): st.code(csv_spec, language="text")
-
-        st.divider(); st.subheader("2D Cross Sections Overlay & Interactive Trend")
+            sc = st.session_state.field_scans[key]
+            available_taus = sc.A.columns[1:].astype(float)
+            idx_m = np.argmin(np.abs(available_taus - ov_tau))
+            col_m = sc.A.columns[1 + idx_m]
+            fft_df = getattr(sc, f"fft_{ov_ch}")
+            label = f"A{key[0]}_B{key[1]}"
+            export_df[label] = fft_df[col_m]
+        
+        csv_spectra = export_df.to_csv(index=False)
+        c_exp1, c_exp2, _ = st.columns([1.2, 1.2, 4])
+        c_exp1.download_button("💾 Save as CSV", csv_spectra, f"Spectra_{ov_ch}_{ov_tau}ps.csv", "text/csv", use_container_width=True)
+        with c_exp2:
+            with st.popover("📋 Copy Data"):
+                st.code(csv_spectra, language="text")
+        
+        st.divider()
+        st.subheader("2D Cross Sections Overlay & Interactive Trend")
         col_cs_ctrl, col_cs_plot = st.columns([1.5, 3])
+        
         with col_cs_ctrl:
             cs_x_axis = st.selectbox("X-Axis", ["Probe Frequency (ν_t)", "Excitation Frequency (ν_τ)"], key="ov_cs_x")
             cs_y_axis = st.selectbox("Y-Axis", ["Amplitude", "Real", "Imaginary", "Phase"], key="ov_cs_y")
             line_type = st.radio("Line Preset", ["y=0", "y=x", "y=-x", "y=2x", "x=0 (Vertical)", "Custom"])
+            
             m, b, is_vert, x_val = 0.0, 0.0, False, 0.0
             if line_type == "y=0": m, b = 0.0, 0.0
             elif line_type == "y=x": m, b = 1.0, 0.0
@@ -722,319 +789,265 @@ with tab3:
             elif line_type == "x=0 (Vertical)": is_vert, x_val = True, 0.0
             else:
                 is_v = st.checkbox("Vertical (x=c)")
-                if is_v: is_vert, x_val = True, st.number_input("x-intercept", value=0.0)
-                else: m, b = st.number_input("Slope", value=1.0), st.number_input("Intercept", value=0.0)
+                if is_v:
+                    is_vert, x_val = True, st.number_input("x-intercept (c)", value=0.0, step=0.1)
+                else:
+                    m, b = st.number_input("Slope (m)", value=1.0, step=0.1), st.number_input("Intercept (b)", value=0.0, step=0.1)
             line_def = {'m': m, 'b': b, 'is_vertical': is_vert, 'x_val': x_val}
-            st.session_state.trend_freq_manual = st.number_input("Target", value=st.session_state.trend_freq_manual, step=0.1)
-            st.session_state.trend_width = st.number_input("Width", value=st.session_state.trend_width, step=0.1)
+
+            st.markdown("<br>**Extract Trend**", unsafe_allow_html=True)
+            st.session_state.trend_freq_manual = st.number_input("Target Frequency (THz)", value=st.session_state.trend_freq_manual, step=0.1, key="trend_freq_ui")
+            st.session_state.trend_width = st.number_input("Width (THz)", value=st.session_state.trend_width, step=0.1)
             st.session_state.trend_method = st.selectbox("Method", ['Center Value', 'Maximum', 'Minimum', 'Integral'])
 
         with col_cs_plot:
-            fig_ov_cs = go.Figure(); trend_x, trend_y, colors_for_trend, all_visible_y = [], [], [], []
+            fig_ov_cs = go.Figure()
+            trend_x, trend_y, colors_for_trend = [], [], []
+            all_visible_y = []
             f_target, f_width, method = st.session_state.trend_freq_manual, st.session_state.trend_width, st.session_state.trend_method
             f_min, f_max = f_target - f_width / 2.0, f_target + f_width / 2.0
+            
             for i, key in enumerate(sorted_keys):
-                sc = st.session_state.temp_scans[key]; x_arr, y_arr, x_lbl = get_cross_section(sc, line_def, cs_x_axis, cs_y_axis, norm_method=norm_method_t3)
+                sc = st.session_state.field_scans[key]
+                x_arr, y_arr, x_lbl = get_cross_section(sc, line_def, cs_x_axis, cs_y_axis, norm_method=norm_method_t3)
+                
                 if x_arr is not None:
-                    fig_ov_cs.add_trace(go.Scatter(x=x_arr, y=y_arr, name=f"{key} K", mode='lines+markers', marker=dict(size=3, color=field_colors[i], opacity=0.01), line=dict(color=field_colors[i], width=2)))
-                    v_mask = (x_arr >= 0) & (x_arr <= tab3_max_vt) if cs_x_axis == "Probe Frequency (ν_t)" else (x_arr >= -tab3_max_vtau) & (x_arr <= tab3_max_vtau)
-                    if np.any(v_mask): all_visible_y.extend(y_arr[v_mask][~np.isnan(y_arr[v_mask])])
-                    mask = (x_arr >= f_min) & (x_arr <= f_max)
-                    if not np.any(mask) or method == 'Center Value': extracted_val = y_arr[np.argmin(np.abs(x_arr - f_target))]
+                    label = f"A:{key[0]}%, B:{key[1]}%"
+                    fig_ov_cs.add_trace(go.Scatter(
+                        x=x_arr, y=y_arr, name=label, mode='lines+markers', 
+                        marker=dict(size=3, color=field_colors[i], opacity=0.01), 
+                        line=dict(color=field_colors[i], width=2),
+                        hovertemplate=f"<b>{label}</b><br>Val: %{{y:.4f}}<br>Freq: %{{x:.3f}} THz<extra></extra>"
+                    ))
+                    
+                    # Track Y values within the visible X range for auto-scaling
+                    if cs_x_axis == "Probe Frequency (ν_t)":
+                        vis_mask = (x_arr >= 0) & (x_arr <= tab3_max_vt)
                     else:
-                        xs, ys = x_arr[mask], y_arr[mask]
-                        if method == 'Maximum': extracted_val = np.max(ys)
-                        elif method == 'Minimum': extracted_val = np.min(ys)
-                        elif method == 'Integral': extracted_val = robust_integrate(xs, ys)
-                    trend_x.append(key); trend_y.append(extracted_val); colors_for_trend.append(field_colors[i])
+                        vis_mask = (x_arr >= -tab3_max_vtau) & (x_arr <= tab3_max_vtau)
+                    
+                    y_vis = y_arr[vis_mask]
+                    if len(y_vis) > 0:
+                        all_visible_y.extend(y_vis[~np.isnan(y_vis)])
+
+                    mask = (x_arr >= f_min) & (x_arr <= f_max)
+                    if not np.any(mask) or method == 'Center Value':
+                        idx = np.argmin(np.abs(x_arr - f_target))
+                        extracted_val = y_arr[idx]
+                    else:
+                        x_sub, y_sub = x_arr[mask], y_arr[mask]
+                        if method == 'Maximum': extracted_val = np.max(y_sub)
+                        elif method == 'Minimum': extracted_val = np.min(y_sub)
+                        elif method == 'Integral': extracted_val = robust_integrate(x_sub, y_sub)
+                    
+                    trend_x.append(key[sort_idx])
+                    trend_y.append(extracted_val)
+                    colors_for_trend.append(field_colors[i])
+            
             if fig_ov_cs.data:
                 fig_ov_cs.update_xaxes(range=[0, tab3_max_vt] if cs_x_axis == "Probe Frequency (ν_t)" else [-tab3_max_vtau, tab3_max_vtau])
                 if all_visible_y:
-                    ymn, ymx = np.min(all_visible_y), np.max(all_visible_y); mar = (ymx - ymn) * 0.05 if ymx != ymn else 0.1
-                    fig_ov_cs.update_yaxes(range=[ymn - mar, ymx + mar])
+                    y_min, y_max = np.min(all_visible_y), np.max(all_visible_y)
+                    margin = (y_max - y_min) * 0.05 if y_max != y_min else 0.1
+                    fig_ov_cs.update_yaxes(range=[y_min - margin, y_max + margin])
+                
                 fig_ov_cs.add_vrect(x0=f_min, x1=f_max, fillcolor="yellow", opacity=0.3, layer="below", line_width=0)
-                fig_ov_cs.update_layout(xaxis_title=x_lbl, height=450, template="plotly_white", clickmode="event+select")
+                fig_ov_cs.update_layout(xaxis_title=x_lbl, yaxis_title=f"{cs_y_axis} (a.u.)", height=450, template="plotly_white", clickmode="event+select")
+                
                 sel_event = st.plotly_chart(fig_ov_cs, width="stretch", on_select="rerun", selection_mode=["points"])
                 if sel_event and sel_event.get("selection", {}).get("points"):
-                    st.session_state.trend_freq_manual = float(sel_event["selection"]["points"][0]["x"]); st.rerun()
+                    clicked_x = float(sel_event["selection"]["points"][0]["x"])
+                    if abs(clicked_x - st.session_state.trend_freq_manual) > 1e-6:
+                        st.session_state.trend_freq_manual = clicked_x
+                        st.rerun()
+
+            # --- EXPORT DATA (Cross Sections) ---
+            cs_export_dict = {}
+            for i, key in enumerate(sorted_keys):
+                sc = st.session_state.field_scans[key]
+                x_arr, y_arr, x_lbl = get_cross_section(sc, line_def, cs_x_axis, cs_y_axis, norm_method=norm_method_t3)
+                if x_arr is not None:
+                    if i == 0: cs_export_dict[x_lbl] = x_arr
+                    cs_export_dict[f"A{key[0]}_B{key[1]}"] = y_arr
+            
+            if cs_export_dict:
+                csv_cs = pd.DataFrame(cs_export_dict).to_csv(index=False)
+                c_cs1, c_cs2, _ = st.columns([1.2, 1.2, 4])
+                c_cs1.download_button("💾 Save as CSV", csv_cs, f"CrossSection_{cs_y_axis}.csv", "text/csv", use_container_width=True)
+                with c_cs2:
+                    with st.popover("📋 Copy Data"):
+                        st.code(csv_cs, language="text")
+
             if trend_x:
-                fig_trend = go.Figure(go.Scatter(x=trend_x, y=trend_y, mode='lines+markers', line=dict(color='gray', dash='dash'), marker=dict(size=12, color=colors_for_trend, line=dict(width=1, color='black'))))
-                fig_trend.update_layout(title=f"Temp Trend ({method})", xaxis_title="K", yaxis_title="Val", height=350, template="plotly_white"); st.plotly_chart(fig_trend, width="stretch")
-                csv_tr = pd.DataFrame({"Temp": trend_x, "Trend": trend_y}).to_csv(index=False); c1, c2, _ = st.columns([1.2, 1.2, 4])
-                c1.download_button("💾 Save Trend", csv_tr, "Trend.csv", "text/csv")
-                with c2: 
-                    with st.popover("📋 Copy Trend"): st.code(csv_tr, language="text")
+                fig_trend = go.Figure()
+                fig_trend.add_trace(go.Scatter(
+                    x=trend_x, y=trend_y, mode='lines+markers', 
+                    line=dict(color='gray', dash='dash'),
+                    marker=dict(size=12, color=colors_for_trend, line=dict(width=1, color='black'))
+                ))
+                fig_trend.update_layout(title=f"Field Dependency ({method} at {f_target:.2f} THz)", xaxis_title=trend_param, yaxis_title=f"{cs_y_axis} (a.u.)", height=350, template="plotly_white")
+                st.plotly_chart(fig_trend, width="stretch")
+
+                # --- EXPORT DATA (Trend) ---
+                csv_trend = pd.DataFrame({trend_param: trend_x, f"Trend_{cs_y_axis}": trend_y}).to_csv(index=False)
+                c_tr1, c_tr2, _ = st.columns([1.2, 1.2, 4])
+                c_tr1.download_button("💾 Save as CSV", csv_trend, f"Trend_{trend_param}.csv", "text/csv", use_container_width=True)
+                with c_tr2:
+                    with st.popover("📋 Copy Data"):
+                        st.code(csv_trend, language="text")
 
 # ==========================================
 # TAB 4: Gaussian Filter Analysis
 # ==========================================
 with tab4:
-    if not st.session_state.sorted_temps:
+    if 'sorted_field_keys' not in st.session_state or not st.session_state.sorted_field_keys:
         st.info("Import data in Tab 1 to proceed.")
     else:
-        st.header("Gaussian Filter Analysis"); cfg = st.session_state.config_loaded
-        if 'gauss_center_t' not in cfg: st.warning("Gaussian parameters not found in config.")
+        st.header("Gaussian Filter Analysis")
+        cfg = st.session_state.config_loaded
+        
+        if 'gauss_center_t' not in cfg:
+            st.warning("Gaussian filter parameters not found in `analysis_config.json`. Please set them in the main 2DAnalysisGUI first.")
         else:
-            st.subheader("Global Filter Parameters"); c_g1, c_g2, c_g3, c_g4 = st.columns([1.5, 1, 1, 1])
-            selected_label = c_g1.select_slider("Inspect Filtered Dataset (T):", options=st.session_state.sorted_temps, key="tab4_slider")
+            # --- GLOBAL SETTINGS ---
+            st.subheader("Global Filter Analysis Parameters")
+            c_g1, c_g2, c_g3, c_g4 = st.columns([1.5, 1, 1, 1.2])
+            field_labels = [f"A:{k[0]}%, B:{k[1]}%" for k in st.session_state.sorted_field_keys]
+            selected_label = c_g1.select_slider("Inspect Filtered Dataset:", options=field_labels, key="tab4_field_slider")
             t4_max_vt = c_g2.number_input("Max ν_t (THz)", value=3.0, step=0.5, key="t4_max_vt")
             t4_max_vtau = c_g3.number_input("Max ν_τ (THz)", value=2.0, step=0.5, key="t4_max_vtau")
             t4_global_vmax = c_g4.number_input("TF Map vmax", value=1.0, step=0.1, key="t4_global_vmax")
             
-            c_g_p1, c_g_p2, c_g_p3 = st.columns([1, 1, 2])
-            ov_val_type = c_g_p1.selectbox("Plot Value", ["Amplitude", "Real", "Imaginary", "Phase"], key="t4_vtoplot")
-            ov_norm = c_g_p2.selectbox("Normalization", ["None", "B-pulse"], key="t4_norm")
+            c_g_p1, c_g_p2, c_g_p3, c_g_p4 = st.columns(4)
+            ov_val_type = c_g_p1.selectbox("Plot Value", ["Amplitude", "Real", "Imaginary", "Phase"], key="t4_global_vtoplot")
+            ov_norm = c_g_p2.selectbox("Normalization", ["None", "B-pulse"], key="t4_global_norm")
             ov_type = c_g_p3.radio("Cross-Section Type", ["Horizontal (Constant τ)", "Vertical (Constant ν_t)"], horizontal=True)
+            trend_param_t4 = c_g_p4.selectbox("Trend Variable", ["Field A (%)", "Field B (%)"], key="trend_var_t4")
 
-            scan = st.session_state.temp_scans[selected_label]
-            st.subheader(f"Filtered Maps: {selected_label} K"); c_m1, c_m2, c_m3 = st.columns(3)
-            with c_m1:
-                Fvt, Fvtau = np.meshgrid(scan.freq_t, scan.freq_tau); ct, ctau, ft, ftau = cfg['gauss_center_t'], cfg['gauss_center_tau'], cfg['gauss_fwhm_t'], cfg['gauss_fwhm_tau']
-                sig_t = ft / 2.35482 if ft > 0 else 1e-10; sig_tau = ftau / 2.35482 if ftau > 0 else 1e-10
-                G = np.exp(-0.5*((Fvt-ct)**2/sig_t**2+(Fvtau-ctau)**2/sig_tau**2)) + np.exp(-0.5*((Fvt+ct)**2/sig_t**2+(Fvtau+ctau)**2/sig_tau**2))
-                fig_f2d = plotly_2d_fft_simple(scan.ft_data * G, scan.freq_t, scan.freq_tau, "Filtered 2D FFT", x_max=t4_max_vt, y_max=t4_max_vtau)
+            selected_key = st.session_state.sorted_field_keys[field_labels.index(selected_label)]
+            scan = st.session_state.field_scans[selected_key]
+            
+            # --- MAPS SECTION ---
+            st.subheader(f"Filtered Maps: {selected_label}")
+            c_map_t1, c_map_t2, c_map_t3 = st.columns(3)
+            
+            with c_map_t1:
+                Freq_t, Freq_tau = np.meshgrid(scan.freq_t, scan.freq_tau)
+                ct, ctau = cfg['gauss_center_t'], cfg['gauss_center_tau']
+                ft, ftau = cfg['gauss_fwhm_t'], cfg['gauss_fwhm_tau']
+                sigma_t = ft / 2.35482 if ft > 0 else 1e-10
+                sigma_tau = ftau / 2.35482 if ftau > 0 else 1e-10
+                G = np.exp(-0.5 * ((Freq_t - ct)**2 / sigma_t**2 + (Freq_tau - ctau)**2 / sigma_tau**2))
+                G += np.exp(-0.5 * ((Freq_t + ct)**2 / sigma_t**2 + (Freq_tau + ctau)**2 / sigma_tau**2))
+                filt_2d = scan.ft_data * G
+                fig_f2d = plotly_2d_fft_simple(filt_2d, scan.freq_t, scan.freq_tau, "Filtered 2D FFT", x_max=t4_max_vt, y_max=t4_max_vtau)
                 st.plotly_chart(fig_f2d, width="stretch")
-            with c_m2:
+            
+            with c_map_t2:
                 if hasattr(scan, 'filtered_df') and scan.filtered_df is not None:
-                    fig_ftt = plotly_2d_map_simple(scan.filtered_df, "Filtered TT Map"); st.plotly_chart(fig_ftt, width="stretch")
-            with c_m3:
+                    fig_ftt = plotly_2d_map_simple(scan.filtered_df, "Filtered Time-Time Map")
+                    st.plotly_chart(fig_ftt, width="stretch")
+                else: st.info("Filtered TT map not available.")
+                
+            with c_map_t3:
                 if hasattr(scan, 'filtered_tf_df') and scan.filtered_tf_df is not None:
-                    z_raw_m = scan.filtered_tf_df.drop(columns='freq').values.T; f_m = scan.filtered_tf_df['freq'].values; t_m = scan.filtered_tf_df.columns[1:].astype(float)
+                    z_raw_map = scan.filtered_tf_df.drop(columns='freq').values.T
+                    freqs_map = scan.filtered_tf_df['freq'].values
+                    taus_map = scan.filtered_tf_df.columns[1:].astype(float)
+                    
                     if ov_norm == "B-pulse" and hasattr(scan, 'fft_B_avg_t7'):
-                        B_avg = scan.fft_B_avg_t7; z_m_comp = 2 * (z_raw_m * np.conj(B_avg)[np.newaxis, :]) / (np.abs(B_avg)**2)[np.newaxis, :]
-                    else: z_m_comp = z_raw_m
-                    if ov_val_type == "Amplitude": z_fm = np.abs(z_m_comp)
-                    elif ov_val_type == "Real": z_fm = np.real(z_m_comp)
-                    elif ov_val_type == "Imaginary": z_fm = np.imag(z_m_comp)
-                    else: z_fm = np.angle(z_m_comp)
-                    zmn, zmx = (0.0, t4_global_vmax) if ov_val_type in ['Amplitude', 'Phase'] else (-t4_global_vmax, t4_global_vmax)
-                    fig_ftf = go.Figure(go.Heatmap(z=z_fm, x=f_m, y=t_m, colorscale=get_plotly_cmap('jet' if ov_val_type not in ['Real', 'Imaginary'] else 'bwr'), zmin=zmn, zmax=zmx))
-                    if ov_type == "Horizontal (Constant τ)": sel_tau = st.select_slider("τ (ps)", options=t_m, value=t_m[0], key="t4_sel_tau"); fig_ftf.add_hline(y=sel_tau, line=dict(color='white', width=2))
-                    else: sel_vt = st.number_input("ν_t (THz)", value=1.0, step=0.1, key="t4_sel_vt"); fig_ftf.add_vline(x=sel_vt, line=dict(color='white', width=2))
-                    fig_ftf.update_layout(title="Filtered TF Map", xaxis_title="ν_t", yaxis_title="τ", height=500, template="plotly_white"); fig_ftf.update_xaxes(range=[0, t4_max_vt]); st.plotly_chart(fig_ftf, width="stretch")
+                        B_avg = scan.fft_B_avg_t7
+                        z_map_complex = 2 * (z_raw_map * np.conj(B_avg)[np.newaxis, :]) / (np.abs(B_avg)**2)[np.newaxis, :]
+                    else: z_map_complex = z_raw_map
 
-            st.divider(); st.subheader("Filtered Batch Overlays")
-            if not hasattr(scan, 'filtered_tf_df') or scan.filtered_tf_df is None: st.error("No filtered data.")
+                    if ov_val_type == "Amplitude": z_final_map = np.abs(z_map_complex)
+                    elif ov_val_type == "Real": z_final_map = np.real(z_map_complex)
+                    elif ov_val_type == "Imaginary": z_final_map = np.imag(z_map_complex)
+                    else: z_final_map = np.angle(z_map_complex)
+                    
+                    zmin_v, zmax_v = (0.0, t4_global_vmax) if ov_val_type in ['Amplitude', 'Phase'] else (-t4_global_vmax, t4_global_vmax)
+
+                    fig_ftf = go.Figure(data=go.Heatmap(
+                        z=z_final_map, x=freqs_map, y=taus_map, colorscale=get_plotly_cmap('jet' if ov_val_type not in ['Real', 'Imaginary'] else 'bwr'),
+                        zmin=zmin_v, zmax=zmax_v
+                    ))
+                    if ov_type == "Horizontal (Constant τ)":
+                        sel_tau = st.select_slider("Select Overlay τ (ps)", options=taus_map, value=taus_map[0], key="t4_sel_tau")
+                        fig_ftf.add_hline(y=sel_tau, line=dict(color='white', width=2))
+                    else:
+                        sel_vt = st.number_input("Select Overlay ν_t (THz)", value=1.0, step=0.1, key="t4_sel_vt")
+                        fig_ftf.add_vline(x=sel_vt, line=dict(color='white', width=2))
+
+                    fig_ftf.update_layout(title=f"Filtered TF Map ({ov_val_type})", xaxis_title="ν_t (THz)", yaxis_title="τ (ps)", height=500, template="plotly_white")
+                    fig_ftf.update_xaxes(range=[0, t4_max_vt]); st.plotly_chart(fig_ftf, width="stretch")
+
+            # --- OVERLAYS SECTION ---
+            st.divider()
+            st.subheader("Filtered Batch Overlays")
+            if not hasattr(scan, 'filtered_tf_df') or scan.filtered_tf_df is None:
+                st.error("Filtered data not found.")
             else:
-                sorted_keys = st.session_state.sorted_temps; temp_colors = get_continuous_colors(sorted_keys, overlay_cmap)
-                fig_t4_ov = go.Figure(); t4_trend_x, t4_trend_y = [], []
-                f_tr, f_w, meth = st.session_state.t4_trend_freq, st.session_state.t4_trend_width, st.session_state.t4_trend_method
-                fmn, fmx = f_tr - f_w/2.0, f_tr + f_w/2.0
-                for i, T in enumerate(sorted_keys):
-                    sc = st.session_state.temp_scans[T]; df_tf = sc.filtered_tf_df; fs, ts = df_tf['freq'].values, df_tf.columns[1:].astype(float)
-                    if ov_type == "Horizontal (Constant τ)": idx_m = np.argmin(np.abs(ts - sel_tau)); z_r = df_tf.drop(columns='freq').values.T[idx_m, :]; x_a = fs
-                    else: idx_m = np.argmin(np.abs(fs - sel_vt)); z_r = df_tf.drop(columns='freq').values.T[:, idx_m]; x_a = ts
-                    if ov_norm == "B-pulse" and hasattr(sc, 'fft_B_avg_t7'): 
-                        B_ref = sc.fft_B_avg_t7 if ov_type == "Horizontal (Constant τ)" else sc.fft_B_avg_t7[idx_m]
-                        z_r = 2 * (z_r * np.conj(B_ref)) / np.abs(B_ref)**2
-                    if ov_val_type == "Amplitude": y_v = np.abs(z_r)
-                    elif ov_val_type == "Real": y_v = np.real(z_r)
-                    elif ov_val_type == "Imaginary": y_v = np.imag(z_r)
-                    else: y_v = np.angle(z_r)
-                    fig_t4_ov.add_trace(go.Scatter(x=x_a, y=y_v, name=f"{T} K", line=dict(color=temp_colors[i])))
-                    mask = (x_a >= fmn) & (x_a <= fmx)
-                    if np.any(mask):
-                        if meth == 'Maximum': val = np.max(y_v[mask])
-                        elif meth == 'Minimum': val = np.min(y_v[mask])
-                        elif meth == 'Integral': val = robust_integrate(x_a[mask], y_v[mask])
-                        else: val = y_v[np.argmin(np.abs(x_a - f_tr))]
-                        t4_trend_x.append(T); t4_trend_y.append(val)
-                fig_t4_ov.add_vrect(x0=fmn, x1=fmx, fillcolor="yellow", opacity=0.3, layer="below", line_width=0)
-                fig_t4_ov.update_layout(title="Filtered Overlays", template="plotly_white", clickmode="event+select")
-                if ov_type == "Horizontal (Constant τ)": fig_t4_ov.update_xaxes(range=[0, t4_max_vt])
-                sel_ev_t4 = st.plotly_chart(fig_t4_ov, width="stretch", on_select="rerun", selection_mode=["points"])
-                if sel_ev_t4 and sel_ev_t4.get("selection", {}).get("points"):
-                    st.session_state.t4_trend_freq = float(sel_ev_t4["selection"]["points"][0]["x"]); st.rerun()
+                sort_idx_t4 = 0 if trend_param_t4 == "Field A (%)" else 1
+                sorted_keys = sorted(st.session_state.sorted_field_keys, key=lambda x: x[sort_idx_t4])
+                trend_vals_t4 = [k[sort_idx_t4] for k in sorted_keys]
+                field_colors = get_continuous_colors(trend_vals_t4, overlay_cmap)
 
+                fig_t4_ov = go.Figure()
+                t4_trend_x, t4_trend_y = [], []
+                f_target, f_width, method = st.session_state.t4_trend_freq, st.session_state.t4_trend_width, st.session_state.t4_trend_method
+                f_min, f_max = f_target - f_width / 2.0, f_target + f_width / 2.0
+
+                for i, key in enumerate(sorted_keys):
+                    sc = st.session_state.field_scans[key]
+                    if not hasattr(sc, 'filtered_tf_df') or sc.filtered_tf_df is None: continue
+                    df_tf = sc.filtered_tf_df; freqs = df_tf['freq'].values; taus = df_tf.columns[1:].astype(float)
+                    
+                    if ov_type == "Horizontal (Constant τ)":
+                        idx_m = np.argmin(np.abs(taus - sel_tau)); z_raw = df_tf.drop(columns='freq').values.T[idx_m, :]; x_arr = freqs
+                    else:
+                        idx_m = np.argmin(np.abs(freqs - sel_vt)); z_raw = df_tf.drop(columns='freq').values.T[:, idx_m]; x_arr = taus
+
+                    if ov_norm == "B-pulse" and hasattr(sc, 'fft_B_avg_t7'):
+                        B_ref = sc.fft_B_avg_t7 if ov_type == "Horizontal (Constant τ)" else sc.fft_B_avg_t7[idx_m]
+                        z_raw = 2 * (z_raw * np.conj(B_ref)) / np.abs(B_ref)**2
+                    
+                    if ov_val_type == "Amplitude": y_vals = np.abs(z_raw)
+                    elif ov_val_type == "Real": y_vals = np.real(z_raw)
+                    elif ov_val_type == "Imaginary": y_vals = np.imag(z_raw)
+                    else: y_vals = np.angle(z_raw)
+                    
+                    fig_t4_ov.add_trace(go.Scatter(x=x_arr, y=y_vals, name=f"A{key[0]}%_B{key[1]}%", line=dict(color=field_colors[i])))
+                    mask = (x_arr >= f_min) & (x_arr <= f_max)
+                    if np.any(mask):
+                        if method == 'Maximum': val = np.max(y_vals[mask])
+                        elif method == 'Minimum': val = np.min(y_vals[mask])
+                        elif method == 'Integral': val = robust_integrate(x_arr[mask], y_vals[mask])
+                        else: val = y_vals[np.argmin(np.abs(x_arr - f_target))]
+                        t4_trend_x.append(key[sort_idx_t4]); t4_trend_y.append(val)
+
+                fig_t4_ov.add_vrect(x0=f_min, x1=f_max, fillcolor="yellow", opacity=0.3, layer="below", line_width=0)
+                fig_t4_ov.update_layout(title="Filtered Overlays", xaxis_title="Freq or Delay", yaxis_title="Val (a.u.)", height=450, template="plotly_white", clickmode="event+select")
+                if ov_type == "Horizontal (Constant τ)": fig_t4_ov.update_xaxes(range=[0, t4_max_vt])
+                
+                sel_event_t4 = st.plotly_chart(fig_t4_ov, width="stretch", on_select="rerun", selection_mode=["points"])
+                if sel_event_t4 and sel_event_t4.get("selection", {}).get("points"):
+                    clicked_x = float(sel_event_t4["selection"]["points"][0]["x"])
+                    if abs(clicked_x - st.session_state.t4_trend_freq) > 1e-6:
+                        st.session_state.t4_trend_freq = clicked_x; st.rerun()
+
+                # --- TREND SECTION ---
                 st.divider(); st.subheader("Extract Filtered Trend")
                 c_t1, c_t2, c_t3 = st.columns(3)
-                st.session_state.t4_trend_freq = c_t1.number_input("Target", value=st.session_state.t4_trend_freq, step=0.1, key="t4_tgt")
-                st.session_state.t4_trend_width = c_t2.number_input("Width", value=st.session_state.t4_trend_width, step=0.1, key="t4_w")
-                st.session_state.t4_trend_method = c_t3.selectbox("Method", ['Center Value', 'Maximum', 'Minimum', 'Integral'], key="t4_mth")
+                st.session_state.t4_trend_freq = c_t1.number_input("Target", value=st.session_state.t4_trend_freq, step=0.1, key="t4_target")
+                st.session_state.t4_trend_width = c_t2.number_input("Width", value=st.session_state.t4_trend_width, step=0.1, key="t4_width")
+                st.session_state.t4_trend_method = c_t3.selectbox("Method", ['Center Value', 'Maximum', 'Minimum', 'Integral'], key="t4_meth")
+                
                 if t4_trend_x:
-                    fig_tr = go.Figure(go.Scatter(x=t4_trend_x, y=t4_trend_y, mode='lines+markers', marker=dict(size=12, color=temp_colors[:len(t4_trend_x)], line=dict(width=1, color='black'))))
-                    fig_tr.update_layout(title="Filtered Trend", xaxis_title="K", yaxis_title="Val", height=400, template="plotly_white"); st.plotly_chart(fig_tr, width="stretch")
-                    csv_t4 = pd.DataFrame({"Temp": t4_trend_x, "Trend": t4_trend_y}).to_csv(index=False); c1, c2, _ = st.columns([1.2, 1.2, 4])
-                    c1.download_button("💾 Save CSV", csv_t4, "FilteredTrend.csv", "text/csv")
+                    fig_tr = go.Figure(go.Scatter(x=t4_trend_x, y=t4_trend_y, mode='lines+markers', marker=dict(size=12, color=field_colors[:len(t4_trend_x)], line=dict(width=1, color='black'))))
+                    fig_tr.update_layout(title=f"Filtered Trend ({method})", xaxis_title=trend_param_t4, yaxis_title="Val (a.u.)", height=400, template="plotly_white")
+                    st.plotly_chart(fig_tr, width="stretch")
+                    csv_t4_tr = pd.DataFrame({trend_param_t4: t4_trend_x, "Trend": t4_trend_y}).to_csv(index=False)
+                    c1, c2, _ = st.columns([1.2, 1.2, 4])
+                    c1.download_button("💾 Save Trend", csv_t4_tr, "FilteredTrend.csv", "text/csv")
                     with c2: 
-                        with st.popover("📋 Copy Data"): st.code(csv_t4, language="text")
-
-# ==========================================
-# TAB 5: Linear Spectroscopy
-# ==========================================
-with tab5:
-    st.header("5. Linear Spectroscopy Analysis")
-    if not st.session_state.sorted_temps:
-        st.info("Import data in Tab 1 to proceed.")
-    else:
-        st.subheader("Reference Data Selection")
-        c_ref1, c_ref2 = st.columns([1, 4])
-        with c_ref1:
-            if st.button("📁 Add Reference(s)", width="stretch", key="add_ref_btn"):
-                ref_paths = select_multiple_files()
-                if ref_paths:
-                    ref_bases = extract_basenames(ref_paths)
-                    for rb in ref_bases:
-                        name = os.path.basename(rb)
-                        try:
-                            # Check for calibration in reference folder
-                            ref_dir = os.path.dirname(rb)
-                            calib_ref = os.path.join(ref_dir, "calibration.csv")
-                            use_calib = st.session_state.config_loaded.get('apply_calibration', True) and os.path.exists(calib_ref)
-                            st.session_state.linear_refs[name] = THzExp(rb, calibration_file=calib_ref if use_calib else None, shift_times=True, verbose=False)
-                        except Exception as e:
-                            st.error(f"Error loading reference {name}: {e}")
-                    st.rerun()
-        
-        if st.session_state.linear_refs:
-            with st.expander("Manage References & Mapping", expanded=True):
-                ref_names = sorted(list(st.session_state.linear_refs.keys()))
-                
-                # Global assignment
-                c_ga1, c_ga2 = st.columns([2, 1])
-                selected_all = c_ga1.selectbox("Assign one reference to ALL datasets:", ["None"] + ref_names)
-                if selected_all != "None":
-                    if c_ga2.button("Apply to All", width="stretch"):
-                        for T in st.session_state.sorted_temps:
-                            st.session_state.dataset_ref_map[T] = selected_all
-                        st.success(f"Assigned {selected_all} to all temperatures.")
-                
-                st.divider()
-                st.markdown("Individual Mapping:")
-                cols = st.columns(2)
-                for i, T in enumerate(st.session_state.sorted_temps):
-                    with cols[i % 2]:
-                        current_ref = st.session_state.dataset_ref_map.get(T, ref_names[0])
-                        idx = ref_names.index(current_ref) if current_ref in ref_names else 0
-                        st.session_state.dataset_ref_map[T] = st.selectbox(f"Ref for {T} K:", options=ref_names, index=idx, key=f"map_{T}")
-
-        st.divider()
-        st.subheader("Analysis Parameters")
-        c1, c2, c3, c4 = st.columns(4)
-        fit_min = c1.number_input("Phase Fit Min (THz)", value=0.4, step=0.1, key="lin_fit_min")
-        fit_max = c2.number_input("Phase Fit Max (THz)", value=1.0, step=0.1, key="lin_fit_max")
-        max_f = c3.number_input("Max Freq to Plot (THz)", value=4.0, step=0.5, key="lin_max_f")
-        overlay_cmap_lin = c4.selectbox("Colormap", options=['magma', 'thermal', 'cividis', 'hot', 'solar', 'sunset', 'agsunset'], index=0, key="lin_cmap")
-        
-        if st.button("🚀 Calculate Absorption Overlays", type="primary", width="stretch"):
-            if not st.session_state.linear_refs:
-                st.error("Please load at least one reference.")
-            else:
-                cfg = st.session_state.config_loaded
-                w_type = ('tukey', 0.5) if cfg.get('fft_window_type') == 'tukey (alpha=0.5)' else cfg.get('fft_window_type', 'hann')
-                t_min, t_max = cfg.get('fft_min_time', -6.0), cfg.get('fft_max_time', 6.0)
-                pad_p2 = cfg.get('fft_pad_p2', 1)
-                
-                results = {}
-                progress = st.progress(0); status = st.empty()
-                for idx, T in enumerate(st.session_state.sorted_temps):
-                    status.text(f"Computing linear spectroscopy for {T} K...")
-                    scan = st.session_state.temp_scans[T]
-                    ref_name = st.session_state.dataset_ref_map.get(T)
-                    if not ref_name: continue
-                    ref_scan = st.session_state.linear_refs[ref_name]
-                    
-                    # Use tau = 0 ps for linear spectroscopy
-                    taus = scan.A.columns[1:].astype(float)
-                    idx_0 = np.argmin(np.abs(taus - 0.0))
-                    col = scan.A.columns[1 + idx_0]
-                    
-                    ref_taus = ref_scan.A.columns[1:].astype(float)
-                    ref_idx_0 = np.argmin(np.abs(ref_taus - 0.0))
-                    ref_col = ref_scan.A.columns[1 + ref_idx_0]
-                    
-                    data_A = np.array([scan.A['time'], scan.A[col]])
-                    data_B = np.array([scan.B['time'], scan.B[col]])
-                    ref_data_A = np.array([ref_scan.A['time'], ref_scan.A[ref_col]])
-                    ref_data_B = np.array([ref_scan.B['time'], ref_scan.B[ref_col]])
-                    
-                    fft_A = do_fft(data_A, window=w_type, min_time=t_min, max_time=t_max, pad_power2=pad_p2)
-                    fft_B = do_fft(data_B, window=w_type, min_time=t_min, max_time=t_max, pad_power2=pad_p2)
-                    ref_fft_A = do_fft(ref_data_A, window=w_type, min_time=t_min, max_time=t_max, pad_power2=pad_p2)
-                    ref_fft_B = do_fft(ref_data_B, window=w_type, min_time=t_min, max_time=t_max, pad_power2=pad_p2)
-                    
-                    try:
-                        T_A = get_T_tds(ref_data_A, ref_fft_A, data_A, fft_A, freqs_for_fit=[fit_min, fit_max])
-                        T_B = get_T_tds(ref_data_B, ref_fft_B, data_B, fft_B, freqs_for_fit=[fit_min, fit_max])
-                        
-                        eps = 1e-10
-                        alpha_A = -np.log(np.clip(T_A[1], eps, None))
-                        alpha_B = -np.log(np.clip(T_B[1], eps, None))
-                        
-                        # Calculate log of reference amplitude and interpolate to match transmission freq axis
-                        ref_alpha_A_raw = np.log(np.clip(ref_fft_A[1], eps, None))
-                        ref_alpha_B_raw = np.log(np.clip(ref_fft_B[1], eps, None))
-                        ref_alpha_A = np.interp(T_A[0], ref_fft_A[0], ref_alpha_A_raw)
-                        ref_alpha_B = np.interp(T_B[0], ref_fft_B[0], ref_alpha_B_raw)
-                        
-                        # Store T_A[0] as the frequency axis to ensure length consistency
-                        results[T] = {
-                            'freq': T_A[0], 
-                            'alpha_A': alpha_A, 'alpha_B': alpha_B,
-                            'ref_alpha_A': ref_alpha_A, 'ref_alpha_B': ref_alpha_B
-                        }
-                    except Exception as e:
-                        st.warning(f"Failed to calculate for {T} K: {e}")
-                        
-                    progress.progress((idx + 1) / len(st.session_state.sorted_temps))
-                
-                st.session_state.absorption_results = results
-                status.empty()
-                st.success("Calculations complete!")
-
-        if st.session_state.absorption_results:
-            st.divider()
-            c_ov1, c_ov2 = st.columns([1.5, 4])
-            ov_log = c_ov1.checkbox("Log Scale Absorption", value=False, key="lin_ov_log")
-            
-            fig_abs = make_subplots(rows=1, cols=2, subplot_titles=["THz A Absorption", "THz B Absorption"], shared_xaxes=True, shared_yaxes=True)
-            colors = get_continuous_colors(st.session_state.sorted_temps, overlay_cmap_lin)
-            
-            unique_refs_plotted = set()
-            for i, T in enumerate(st.session_state.sorted_temps):
-                res = st.session_state.absorption_results.get(T)
-                if res is None: continue
-                
-                # Sample Absorption
-                fig_abs.add_trace(go.Scatter(x=res['freq'], y=res['alpha_A'], name=f"{T}K", line=dict(color=colors[i])), row=1, col=1)
-                fig_abs.add_trace(go.Scatter(x=res['freq'], y=res['alpha_B'], name=f"{T}K", line=dict(color=colors[i]), showlegend=False), row=1, col=2)
-                
-                # Reference log-amplitude (dashed)
-                ref_name = st.session_state.dataset_ref_map.get(T)
-                show_leg = ref_name not in unique_refs_plotted
-                fig_abs.add_trace(go.Scatter(x=res['freq'], y=res['ref_alpha_A'], name=f"Ref: {ref_name}" if show_leg else None, 
-                                             line=dict(color=colors[i], dash='dash'), opacity=0.4, showlegend=show_leg), row=1, col=1)
-                fig_abs.add_trace(go.Scatter(x=res['freq'], y=res['ref_alpha_B'], name=f"Ref: {ref_name}" if show_leg else None, 
-                                             line=dict(color=colors[i], dash='dash'), opacity=0.4, showlegend=False), row=1, col=2)
-                if ref_name: unique_refs_plotted.add(ref_name)
-            
-            fig_abs.update_layout(title="Absorption Overlays (-ln|T|)", height=500, template="plotly_white")
-            fig_abs.update_xaxes(title_text="Frequency (THz)", range=[0, max_f])
-            fig_abs.update_yaxes(title_text="Absorption (a.u.)", row=1, col=1, rangemode="nonnegative")
-            fig_abs.update_yaxes(row=1, col=2, rangemode="nonnegative")
-            if ov_log:
-                fig_abs.update_yaxes(type="log")
-            st.plotly_chart(fig_abs, width="stretch")
-
-            # Export
-            st.subheader("Export Absorption Data")
-            first_key = list(st.session_state.absorption_results.keys())[0]
-            freqs = st.session_state.absorption_results[first_key]['freq']
-            
-            df_export_A = pd.DataFrame({'Frequency (THz)': freqs})
-            df_export_B = pd.DataFrame({'Frequency (THz)': freqs})
-            
-            for T in st.session_state.sorted_temps:
-                res = st.session_state.absorption_results.get(T)
-                if res:
-                    if len(res['alpha_A']) == len(freqs):
-                        df_export_A[f"{T}K"] = res['alpha_A']
-                    if len(res['alpha_B']) == len(freqs):
-                        df_export_B[f"{T}K"] = res['alpha_B']
-            
-            c_exp1, c_exp2 = st.columns(2)
-            csv_A = df_export_A.to_csv(index=False)
-            c_exp1.download_button("💾 Save THz A Absorption", csv_A, "Absorption_A.csv", "text/csv", width="stretch")
-            
-            csv_B = df_export_B.to_csv(index=False)
-            c_exp2.download_button("💾 Save THz B Absorption", csv_B, "Absorption_B.csv", "text/csv", width="stretch")
+                        with st.popover("📋 Copy Trend"): st.code(csv_t4_tr, language="text")

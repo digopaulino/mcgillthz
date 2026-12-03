@@ -1,21 +1,21 @@
 @echo off
-:: Launches the 2D THz Averaging GUI inside the "thz" conda environment.
+:: Launches the 2D THz Analysis GUI for old (LabVIEW) data inside the "thz" conda environment.
 :: If that environment doesn't exist yet, double-click install_thz_env.bat
 :: (in the main mcgillthz folder) once first.
 setlocal
-title 2D THz Averaging GUI
+title 2D THz Analysis GUI (old LabVIEW data)
 
 call "%~dp0_conda_env.bat" activate
 if errorlevel 1 goto :end_pause
 
 cd /d "%~dp0..\..\GUIs"
-echo Starting 2D THz Averaging GUI...
-streamlit run 2DAverageGUI.py
+echo Starting 2D THz Analysis GUI (old LabVIEW data)...
+streamlit run 2D_old\2DAnalysisGUI.py
 
 if errorlevel 1 (
     echo.
     echo =======================================================================
-    echo ERROR: The 2D THz Averaging GUI crashed or failed to start.
+    echo ERROR: The 2D THz Analysis GUI crashed or failed to start.
     echo =======================================================================
     echo Scroll up to see the error message. If a package is missing, run
     echo install_thz_env.bat in the main mcgillthz folder to fix it.

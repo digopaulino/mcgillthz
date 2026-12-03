@@ -1,5 +1,5 @@
 #!/bin/bash
-# Launches the 2D THz Field Scan GUI inside the "thz" conda environment.
+# Launches the 2D THz Field Scan GUI for data from the new acquisition program inside the "thz" conda environment.
 # If that environment doesn't exist yet, double-click install_thz_env.command
 # (in the main mcgillthz folder) once first.
 
@@ -8,8 +8,8 @@ source "$LAUNCHER_DIR/_conda_env.sh"
 thz_activate || { thz_pause; exit 1; }
 
 cd "$LAUNCHER_DIR/../../GUIs" || exit 1
-echo "Starting 2D THz Field Scan GUI..."
-streamlit run 2DFieldScanGUI.py
+echo "Starting 2D THz Field Scan GUI (new acquisition program)..."
+streamlit run 2D_new/2DFieldScanGUI.py
 
 if [ $? -ne 0 ]; then
     echo ""

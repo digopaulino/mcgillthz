@@ -42,19 +42,29 @@ All GUIs are built with Streamlit and live in the *GUIs/* folder. After running 
 |---|---|
 | `TDSAnalysisGUI` | THz time-domain spectroscopy, in transmission or reflection: FFT, phase correction, transmission/reflection coefficients and response functions (refractive index, conductivity, ...). |
 | `TRTSAnalysisGUI` | Time-resolved THz spectroscopy: imports and averages raw pump-probe data, and extracts the photoinduced material response. |
-| `2DCalibrationGUI` | Generates the calibration file for the 2D THz setup. |
-| `2DAverageGUI` | Batch phase-flip correction, averaging and merging of 2D THz scans. |
-| `2DAnalysisGUI` | Full analysis of a single 2D THz scan: import, leaked-channel subtraction, individual FFTs and THz-TDS, windowing, 2D FFT and filtering, with PDF report export. |
-| `2DBatchAnalysisGUI` | Analyzes and compares a batch of 2D THz scans against any parameter. |
-| `2DFieldScanGUI` | Compares 2D THz scans taken at different THz field strengths. |
-| `2DTempScanGUI` | Compares 2D THz scans taken at different temperatures. |
+
+The 2D THz GUIs come in two sets, one for each acquisition program:
+
+* *GUIs/2D_new/* - for data taken with the new Python acquisition program (2DTHzCode, `thz2d`). Its files are already intensity-calibrated, and the scans exported from its post-processing tab (`PREFIX_avg_cor_AB.csv` ...) already have the leak removed, so these GUIs have no calibration or leak-subtraction step. They read the time axis and delays from the file header, and find the leaked-background file (`PREFIX_..._bg.csv`, next to the data or in its `raw_files` folder) so you can see the data with or without the background. Launchers: `run_<GUI name>`.
+* *GUIs/2D_old/* - for data taken with the old LabVIEW program. Launchers: `run_<GUI name>_old`.
+
+| GUI | New | Old | What it does |
+|---|---|---|---|
+| `2DCalibrationGUI` | | ✓ | Generates the calibration file for the 2D THz setup (the new program calibrates while measuring). |
+| `2DAverageGUI` | | ✓ | Batch phase-flip correction, averaging and merging of 2D THz scans (the new program does this in its post-processing tab). |
+| `2DAnalysisGUI` | ✓ | ✓ | Full analysis of a single 2D THz scan: import, leaked-channel subtraction (old) or leaked-background view (new), individual FFTs and THz-TDS, windowing, 2D FFT and filtering, with PDF report export. |
+| `2DBatchAnalysisGUI` | ✓ | ✓ | Analyzes and compares a batch of 2D THz scans against any parameter. |
+| `2DFieldScanGUI` | ✓ | ✓ | Compares 2D THz scans taken at different THz field strengths. |
+| `2DTempScanGUI` | ✓ | ✓ | Compares 2D THz scans taken at different temperatures. |
+
+The batch, field and temperature GUIs use the `analysis_config.json` that `2DAnalysisGUI` saves in the data folder. When you select every file of a folder in the new-data versions, they use one file set per scan: the exported average (`_avg_cor`) if there is one, then any other export, then the average (`_avg`), then the first repetition.
 
 To open a GUI from a terminal instead, run it with Streamlit from the *GUIs/* folder:
 
 ```
 conda activate thz
 cd GUIs
-streamlit run 2DAnalysisGUI.py
+streamlit run 2D_new/2DAnalysisGUI.py
 ```
 
 # File Tree
@@ -68,12 +78,13 @@ In the *mcgillthz/* folder, the separate files are organized as follows:
 - trts_analysis.py - All functions needed for 2D time-resolved THz spectroscopy.
 - basic_plots.py - Basic functions to do quick standard plots and some interactive plots, including 2D color plots and plots with a slider to help visualizing different pump-probe time delays.
 - twodim_analysis.py - All functions and classes needed to do 2D coherent THz spectroscopy (leak subtraction, windowing, 2D FFTs, filtering, calibration and channel-flip correction).
+- thz2d_import.py - Reads 2D THz scans from the new acquisition program (`THzExpNew`, same structure as `THzExp`), including the leaked background and the export's leak.
 - scripts/ - Standalone scripts (frequency-domain averaging and 2D calibration) meant to be copied next to the data and edited.
 
 The other folders are:
 
 - *tutorials/* - Jupyter notebooks with all the essential steps for analyzing TDS, TRTS and 2D THz data, with example data in *tutorials/data/*. Open them with the `thz` environment (e.g. `conda activate thz` then `jupyter lab`).
-- *GUIs/* - The Streamlit GUIs described above.
+- *GUIs/* - The Streamlit GUIs described above (2D ones in *2D_new/* and *2D_old/*).
 - *GUI-launchers/* - Double-click launchers for the GUIs (*Mac/* and *Windows/*), plus the helper scripts the launchers and installer share.
 - `environment.yml` - The list of packages in the `thz` environment. If you add a package here, also add it to `GUI-launchers/_check_env.py` so the installer can detect when it is missing.
 
