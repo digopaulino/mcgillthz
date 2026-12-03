@@ -19,8 +19,8 @@ if parent_dir not in sys.path:
 # --- IMPORT USER PACKAGE ---
 try:
     from mcgillthz.trts_analysis import (import_trts_rawdata, save_trts_averagefd_files, get_T_trts, skin_depth,
-                                         read_tds_fit_params)
-    from mcgillthz.tds_analysis import sig_tinkham, MODEL_TERMS, model_param_names, eps_model
+                                         read_tds_fit_params, flag_trts_scans, trts_delay_errors)
+    from mcgillthz.tds_analysis import sig_tinkham, sig_tinkham_dT, MODEL_TERMS, model_param_names, eps_model
     from mcgillthz.misc import n_from_eps
     from mcgillthz.fft_utils import do_fft_all_taus
 except ImportError as e:
@@ -38,6 +38,7 @@ st.markdown("""
     /* Tab 2: delay slider bar stays pinned below the app header while scrolling */
     /* (the sticky element is the container's layout wrapper, which spans the whole tab) */
     [data-testid="stLayoutWrapper"]:has(> .st-key-t2_sticky) { position: sticky; top: 3.75rem; z-index: 999; }
+    .st-key-q_metrics [data-testid="stMetricValue"] { font-size: 1.5rem; }
     .st-key-t2_sticky { background: #ffffff; padding: 0.4rem 0 1.1rem 0; border-bottom: 1px solid rgba(49, 51, 63, 0.15); }
     </style>
     """, unsafe_allow_html=True)
@@ -74,7 +75,10 @@ IMPORT_DEFAULTS = {
     'imp_posfix': '.d25', 'imp_marker': 'Average', 'imp_auto_navg': True, 'imp_navg': 7,
     'imp_stop_next': True, 'imp_first_delay': 0.0, 'imp_max_t_bg': 0.3, 'imp_max_time': 0.0, 'imp_ch1_col': 1, 'imp_ch2_col': 2, 'imp_ref_sign': '-', 'imp_window': 'tukey', 'imp_tukey_alpha': 0.6,
     'imp_pad_p2': 1, 'imp_subt_phase': True, 'imp_phase_fmin': 1.5, 'imp_phase_fmax': 3.0, 'imp_phase_method': 'unwrap',
+    'imp_excluded': [],         # scan files left out of the averages (not a widget; saved in the config)
 }
+QUALITY_DEFAULTS = {'q_ratio': 1.5, 'q_z': 3.5, 'q_list': 'Flagged & excluded'}
+Q_LISTS = ['Flagged & excluded', 'All files']
 ANALYSIS_DEFAULTS = {
     'an_geometry': 'Transmission', 'an_fft_source': FD_AVG, 'an_win': 'hann', 'an_tukey_alpha': 0.5,
     'an_tmin': 0.0, 'an_tmax': 3.0, 'an_pad': 1, 'an_fmin': 0.5, 'an_fmax': 3.0, 'an_fit_fmin': 1.5, 'an_fit_fmax': 3.0,
@@ -92,7 +96,7 @@ PLOT_DEFAULTS = {
     't4_f_pos': '1.0, 2.0, 3.0', 't4_f_width': 0.2, 't4_norm': False, 't4_flip': False,
     't4_fit': 'None', 't4_fit_auto_start': True, 't4_fit_start': 0.5, 't4_fit_end': 1000.0,
 }
-DEFAULTS = {**IMPORT_DEFAULTS, **ANALYSIS_DEFAULTS, **MODEL_DEFAULTS, **PLOT_DEFAULTS}
+DEFAULTS = {**IMPORT_DEFAULTS, **QUALITY_DEFAULTS, **ANALYSIS_DEFAULTS, **MODEL_DEFAULTS, **PLOT_DEFAULTS}
 CONFIG_KEYS = list(DEFAULTS.keys())
 
 # Keys written through the Session State API in this run. Widgets with these keys take their value from Session State;
@@ -160,6 +164,19 @@ if 'data_version' not in st.session_state: st.session_state.data_version = 0
 if 'imp_folder' not in st.session_state: st.session_state.imp_folder = ""
 if 'loaded_folder' not in st.session_state: st.session_state.loaded_folder = ""
 if 'import_msgs' not in st.session_state: st.session_state.import_msgs = []
+
+# The averages always leave out the files in imp_excluded: when the list changes (buttons of the data-quality section,
+# Load Config), the data set is imported again with the settings of the last import
+if (st.session_state.trts is not None and st.session_state.get('_import_kwargs') is not None
+        and sorted(set(st.session_state.imp_excluded)) != st.session_state.trts['exclude_requested']):
+    try:
+        st.session_state.trts = import_trts_rawdata(st.session_state.loaded_folder, **st.session_state['_import_kwargs'],
+                                                    exclude_files=sorted(set(st.session_state.imp_excluded)))
+        st.session_state.data_version += 1
+        st.session_state.pop('_an_cache', None)
+    except Exception as e:
+        st.session_state['_excl_error'] = f"Could not apply the exclusions: {e}"
+        put('imp_excluded', list(st.session_state.trts['exclude_requested']))
 
 
 # ==========================================
@@ -423,6 +440,18 @@ def compute_analysis(data, s):
     out['sig'] = sig * scale
     out['sig_err'] = sig_err * scale if sig_err is not None else None
     out['sig_unit'] = 'S' if SIG_UNITS[s['mdl_sig_unit']] is None else s['mdl_sig_unit']
+
+    # Im Δσ / Re Δσ (independent of d and of the units). Its error comes straight from the amplitude and phase errors
+    # of T, because the errors of Re Δσ and Im Δσ are correlated: d(Im/Re) = Im(conj(σ) dσ) / Re(σ)^2
+    with np.errstate(divide='ignore', invalid='ignore'):
+        out['sig_ratio'] = np.imag(sig) / np.real(sig)
+        if sig_err is not None:
+            Tc_all = A * np.exp(1j * P)
+            dsig = sig_tinkham_dT(Tc_all, d, n_sub[:, None] if np.ndim(n_sub) else n_sub, reflection)
+            dr = lambda dk: np.imag(np.conj(sig) * dk) / np.real(sig)**2
+            out['sig_ratio_err'] = np.sqrt((dr(dsig * np.exp(1j * P)) * Aerr)**2 + (dr(dsig * 1j * Tc_all) * Perr)**2)
+        else:
+            out['sig_ratio_err'] = None
     return out
 
 
@@ -515,6 +544,7 @@ def quantity_catalog(A):
                                     label=f"Re Δσ ({A['sig_unit']})", div=True),
             'Im Δσ (Tinkham)': dict(dom='f', z=np.imag(A['sig']), err=np.imag(sig_e) if sig_e is not None else None,
                                     label=f"Im Δσ ({A['sig_unit']})", div=True),
+            'Im Δσ / Re Δσ (Tinkham)': dict(dom='f', z=A['sig_ratio'], err=A['sig_ratio_err'], label='Im Δσ / Re Δσ', div=True),
         })
     for v in cat.values():
         v['x'] = A['t'] if v['dom'] == 't' else A['f']
@@ -620,6 +650,16 @@ def exp_fit(tau, y, n_exp, start, end):
         pars = pars[[2, 3, 0, 1, 4]]; perr = perr[[2, 3, 0, 1, 4]]
     xc = np.unique(np.concatenate([np.linspace(0, span, 300), np.geomspace(min(1e-3, span), span, 300)]))
     return pars, perr, names, xc + start, model(xc, *pars), r2
+
+
+def scan_set_error_pct(S, keep):
+    """Standard errors of E1 and E2 (RMS over time, % of the E_ref peak) of the scans S[keep] of one delay."""
+    S = S[np.asarray(keep, dtype=bool)]
+    if len(S) < 2:
+        return np.nan, np.nan
+    pk = np.max(np.abs(np.mean(S[:, 3], axis=0))) or 1.0
+    err = np.std(S[:, 1:3], axis=0, ddof=1) / np.sqrt(len(S))
+    return tuple(100 * np.sqrt(np.mean(err**2, axis=1)) / pk)
 
 
 def no_data_info():
@@ -757,14 +797,22 @@ with tab1:
         else:
             progress = st.progress(0.0, text="Importing...")
             try:
-                data = import_trts_rawdata(folder, **get_import_kwargs(ss), lockin_full_scale=LOCKIN_FULL_SCALE,
+                # Exclusions: kept when importing the same folder again, else taken from the folder's config (if any)
+                if folder == ss.loaded_folder:
+                    excl = sorted(set(ss.imp_excluded))
+                else:
+                    excl = (load_config(folder, ['imp_excluded']) or {}).get('imp_excluded', [])
+                kw = dict(get_import_kwargs(ss), lockin_full_scale=LOCKIN_FULL_SCALE)
+                data = import_trts_rawdata(folder, **kw, exclude_files=excl,
                                            progress_callback=lambda i, n, f: progress.progress(i / max(n, 1), text=f"Importing {f}"))
+                ss['_import_kwargs'] = kw
                 ss.trts = data
                 ss.data_version += 1
                 ss.loaded_folder = folder
                 ss.pop('_an_cache', None)
                 pending = set_dynamic_defaults(data)
-                msgs = []
+                pending['imp_excluded'] = excl
+                msgs = [f"{len(data['excluded_files'])} file(s) excluded from the averages (see 2. Data Quality)."] if excl else []
                 cfg = load_config(folder, list(ANALYSIS_DEFAULTS) + list(MODEL_DEFAULTS))
                 if cfg:
                     pending.update(cfg)
@@ -808,12 +856,12 @@ with tab1:
                        f"with its own sensitivities; see the table below.")
         files_df = pd.DataFrame([{'Delay (ps)': f['delay'], 'Average file(s)': ", ".join(f['average_files']),
                                   'Header delay (ps)': ", ".join(f"{hd:g}" for hd in f['header_delays']),
-                                  'N scans': f['n_scans'],
+                                  'N scans': f['n_scans'], 'Excluded': ", ".join(f['excluded_files']),
                                   'Lock-in 1': ", ".join(fmt_volts(sv.get(1)) for sv in f['sensitivity']),
                                   'Lock-in 2': ", ".join(fmt_volts(sv.get(2)) for sv in f['sensitivity']),
                                   'Factor ch. 1': ", ".join(f"{fc[0]:g}" for fc in f['factors']),
                                   'Factor ch. 2': ", ".join(f"{fc[1]:g}" for fc in f['factors']),
-                                  'Scan files': ", ".join(f['scan_files'])} for f in data['files']])
+                                  'Scan files used': ", ".join(f['scan_files'])} for f in data['files']])
         with st.expander("📋 Files used per delay", expanded=False):
             st.dataframe(files_df, width="stretch", hide_index=True)
         with st.expander("📄 Header of the first average file (metadata)"):
@@ -837,10 +885,171 @@ with tab1:
         st.info("Select a folder and press **Import & Average**.")
 
     # ------------------------------------------------------------------
+    # Data quality: delays with large errors and noisy individual files
+    # ------------------------------------------------------------------
+    st.divider()
+    st.header("2. Data Quality & File Selection")
+    st.caption("Each scan file is compared with the other scans of the same pump-probe delay. Its channel 1 is fitted to "
+               "their median as a·E1(t − δt), which separates an **amplitude** change, a **time shift** (jitter or drift of "
+               "the THz delay line) and the remaining **noise**. Noise values are relative to the typical scan at that delay "
+               "(×1 = typical), so a delay that is noisy as a whole does not flag all of its files: such delays show up in "
+               "the error plot below instead.")
+    if ss.get('_excl_error'):
+        st.error(ss.pop('_excl_error'))
+    if data is None:
+        st.info("Import data first.")
+    else:
+        c1, c2, c3 = st.columns(3)
+        W(c1.number_input, "Noise threshold (× typical at that delay)", min_value=1.0, step=0.1, format="%.2f", key='q_ratio',
+          help="A file is flagged when its noise, E2 noise or background noise is this many times the median of the "
+               "files at the same delay.")
+        W(c2.number_input, "Outlier threshold (robust z-score)", min_value=1.0, step=0.5, format="%.1f", key='q_z',
+          help="Amplitude changes and time shifts are flagged when their robust z-score (deviation from the median in units "
+               "of 1.4826·MAD, over all files) is above this value. Delays are flagged when the z-score of their error is.")
+        q = flag_trts_scans(data['scan_quality'], ss.q_ratio, ss.q_z)
+        de = trts_delay_errors(data, ss.q_z)
+        excluded = set(data['excluded_files'])
+        q['excluded'] = q['file'].isin(excluded)
+        all_cols = list(dict.fromkeys(q['column']))         # every delay, also those dropped by the exclusions
+        n_flag_active = int((q['flagged'] & ~q['excluded']).sum())
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Flagged files", f"{int(q['flagged'].sum())} / {len(q)}")
+        m2.metric("Flagged, in use", n_flag_active, help="Flagged files that are still included in the averages.")
+        m3.metric("Excluded", len(excluded), help="Files left out of the averages.")
+        m4.metric("Noisy delays", int(de['flagged'].sum()), help="Delays whose averaged errors are unusually large.")
+
+        # --- Delays ---
+        st.subheader("Error level per pump-probe delay")
+        fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.06, row_heights=[0.38, 0.38, 0.24])
+        for r, (k, lbl, color) in enumerate([('E1', 'E1 (ch. 1)', COLORS['E1']), ('E2', 'E2 (ch. 2)', COLORS['E2'])], start=1):
+            fig.add_trace(go.Scatter(x=de['column'], y=de[f'err_{k}_pct'], mode='lines+markers', name=f'{k} error',
+                                     line=dict(color=color), marker=dict(size=6)), row=r, col=1)
+            bad = de[de[f'z_{k}'] > ss.q_z]
+            fig.add_trace(go.Scatter(x=bad['column'], y=bad[f'err_{k}_pct'], mode='markers', name='large error',
+                                     marker=dict(size=14, color='rgba(0,0,0,0)', line=dict(color='#d62728', width=2)),
+                                     showlegend=(r == 1), legendgroup='bad'), row=r, col=1)
+            fig.update_yaxes(title_text=f'{k} error (%)', row=r, col=1)
+        counts = q.groupby('column', sort=False).agg(flagged=('flagged', 'sum'), excluded=('excluded', 'sum')).reindex(all_cols)
+        fig.add_trace(go.Bar(x=all_cols, y=counts['flagged'], name='flagged', marker_color='#ff7f0e'), row=3, col=1)
+        fig.add_trace(go.Bar(x=all_cols, y=counts['excluded'], name='excluded', marker_color='#7f7f7f'), row=3, col=1)
+        fig.update_yaxes(title_text='Files', row=3, col=1)
+        fig.update_xaxes(type='category', categoryorder='array', categoryarray=all_cols)
+        fig.update_xaxes(title_text='Pump-probe delay τ (ps), uniform spacing', row=3, col=1)
+        fig.update_layout(barmode='group')
+        st.plotly_chart(base_layout(fig, height=520, uirev='q_delays'), width="stretch")
+        st.caption("Standard error of the averaged E1 and E2 (RMS over the time window, % of the E_ref peak) with the files "
+                   "currently used. Circled: robust z-score above the outlier threshold.")
+        bad = de[de['flagged']]
+        if len(bad):
+            items = []
+            for _, r in bad.iterrows():
+                nf = int(q[(q['column'] == r['column']) & q['flagged'] & ~q['excluded']].shape[0])
+                items.append(f"**{r['column']} ps** (E1 {r['err_E1_pct']:.2f}%, E2 {r['err_E2_pct']:.2f}%; "
+                             f"{nf} flagged file{'s' if nf != 1 else ''} still averaged)")
+            st.warning("Unusually large errors at " + "; ".join(items) + ".")
+
+        # --- Files ---
+        st.subheader("Individual files")
+        status = lambda r: '⛔ excluded' if r['excluded'] else ('🚩 flagged' if r['flagged'] else '✓ ok')
+        q['Status'] = q.apply(status, axis=1)
+        W(st.radio, "List", Q_LISTS, key='q_list', horizontal=True, label_visibility='collapsed')
+        shown = q if ss.q_list == 'All files' else q[q['flagged'] | q['excluded']]
+        table = pd.DataFrame({'Status': shown['Status'], 'Delay (ps)': shown['delay'], 'File': shown['file'],
+                              'Reason': shown['reason'], 'Noise ×': shown['noise_ratio'], 'E2 noise ×': shown['noise_E2_ratio'],
+                              'Background ×': shown['bg_ratio'], 'Amplitude (%)': shown['amp_pct'], 'Time shift (fs)': shown['shift_fs']})
+        st.dataframe(table, width="stretch", hide_index=True, height=min(38 + 35 * len(table), 330),
+                     column_config={c: st.column_config.NumberColumn(format="%.2f") for c in ['Noise ×', 'E2 noise ×', 'Background ×']}
+                     | {'Amplitude (%)': st.column_config.NumberColumn(format="%+.1f"),
+                        'Time shift (fs)': st.column_config.NumberColumn(format="%+.1f"),
+                        'Delay (ps)': st.column_config.NumberColumn(format="%g")})
+
+        # --- Inspect one file ---
+        st.subheader("Inspect a file")
+        if shown.empty:
+            st.info("No flagged or excluded files. Choose **All files** to inspect any file.")
+        else:
+            labels = {r['file']: f"{r['Status'].split()[0]}  τ = {r['column']} ps  ·  {r['file']}" + (f"  —  {r['reason']}" if r['reason'] else '')
+                      for _, r in shown.iterrows()}
+            if ss.get('q_file') not in labels:
+                put('q_file', next(iter(labels)))
+            W(st.selectbox, "File", list(labels), key='q_file', format_func=lambda f: labels.get(f, f))
+            r = q[q['file'] == ss.q_file].iloc[0]
+            S = data['scans_all'][r['column']]
+            i = int(r['index'])
+            col_scans = q[q['column'] == r['column']].sort_values('index')
+            others = [j for j in range(len(S)) if j != i]
+
+            if r['excluded']:
+                st.markdown(f"⛔ **Excluded from the averages**" + (f" (flagged: {r['reason']})" if r['flagged'] else ""))
+            elif r['flagged']:
+                st.markdown(f"🚩 **Flagged:** {r['reason']}")
+            else:
+                st.markdown("✓ **Not flagged**")
+            with st.container(key='q_metrics'):
+                m = st.columns(5)
+                m[0].metric("Amplitude", f"{r['amp_pct']:+.1f}%", help="E1 amplitude relative to the other files of this delay.")
+                m[1].metric("Time shift", f"{r['shift_fs']:+.1f} fs", help="Time shift of E1 relative to the other files of this delay.")
+                m[2].metric("Noise", f"×{r['noise_ratio']:.2f}", help="E1 residual after removing amplitude and shift, relative to the typical file at this delay.")
+                m[3].metric("E2 noise", f"×{r['noise_E2_ratio']:.2f}", help="Deviation of E2 from the other files, relative to the typical file at this delay.")
+                m[4].metric("Background", f"×{r['bg_ratio']:.2f}", help="Noise before the THz pulse, relative to the typical file at this delay.")
+
+            # Effect of excluding / including this file on the errors of its delay
+            keep_now = ~col_scans['excluded'].values
+            keep_new = keep_now.copy()
+            keep_new[i] = not keep_now[i]
+            e_now, e_new = scan_set_error_pct(S, keep_now), scan_set_error_pct(S, keep_new)
+            verb = "Including it again" if r['excluded'] else "Excluding it"
+            fmt = lambda v: "–" if not np.isfinite(v) else f"{v:.2f}%"
+            st.caption(f"{verb} changes the standard error at τ = {r['column']} ps from E1 {fmt(e_now[0])} → {fmt(e_new[0])}, "
+                       f"E2 {fmt(e_now[1])} → {fmt(e_new[1])} (% of the E_ref peak), with {int(keep_new.sum())} of {len(S)} files.")
+
+            t = S[i, 0]
+            med = np.median(S[others], axis=0) if others else S[i]
+            fig = make_subplots(rows=2, cols=2, shared_xaxes=True, vertical_spacing=0.1, horizontal_spacing=0.08,
+                                subplot_titles=["E1 (ch. 1)", "E2 (ch. 2, pump-induced)",
+                                                "E1 − median of the other files", "E2 − median of the other files"])
+            for cc, ch in [(1, 1), (2, 2)]:
+                for n_o, j in enumerate(others):
+                    exc = bool(col_scans['excluded'].values[j])
+                    for rr, y in [(1, S[j, ch]), (2, S[j, ch] - med[ch])]:
+                        fig.add_trace(go.Scatter(x=t, y=y, mode='lines', line=dict(color='#9e9e9e', width=0.8, dash='dot' if exc else 'solid'),
+                                                 opacity=0.6, name='other files at this delay', legendgroup='oth', hoverinfo='skip',
+                                                 showlegend=(n_o == 0 and cc == 1 and rr == 1)), row=rr, col=cc)
+                fig.add_trace(go.Scatter(x=t, y=med[ch], mode='lines', line=dict(color='black', width=1.2, dash='dash'),
+                                         name='median of the other files', legendgroup='med', showlegend=(cc == 1)), row=1, col=cc)
+                fig.add_trace(go.Scatter(x=t, y=S[i, ch], mode='lines', line=dict(color='#d62728', width=1.6),
+                                         name=r['file'], legendgroup='sel', showlegend=(cc == 1)), row=1, col=cc)
+                fig.add_trace(go.Scatter(x=t, y=S[i, ch] - med[ch], mode='lines', line=dict(color='#d62728', width=1.4),
+                                         name=r['file'], legendgroup='sel', showlegend=False), row=2, col=cc)
+                fig.update_xaxes(title_text="THz time t (ps)", row=2, col=cc)
+            fig.update_yaxes(title_text="Field (V)", row=1, col=1)
+            fig.update_yaxes(title_text="Difference (V)", row=2, col=1)
+            st.plotly_chart(base_layout(fig, height=600, uirev='q_inspect'), width="stretch")
+            st.caption("Grey: the other files of this delay (dotted if excluded). The difference plots show how far each file is "
+                       "from the median of the others: a file whose red trace is much larger than the grey ones is an outlier.")
+
+            c1, c2, c3 = st.columns(3)
+            if r['excluded']:
+                if c1.button("↩️ Include this file again", width="stretch", type="primary"):
+                    rerun_with({'imp_excluded': sorted(excluded - {r['file']})})
+            else:
+                if c1.button("⛔ Exclude this file from the averages", width="stretch", type="primary",
+                             disabled=int(keep_now.sum()) <= 1, help="At least one file per delay must remain."):
+                    rerun_with({'imp_excluded': sorted(excluded | {r['file']})})
+            to_excl = set(q.loc[q['flagged'] & ~q['excluded'], 'file'])
+            if c2.button(f"⛔ Exclude all flagged files ({len(to_excl)})", width="stretch", disabled=not to_excl):
+                rerun_with({'imp_excluded': sorted(excluded | to_excl)})
+            if c3.button(f"↩️ Include all files ({len(excluded)} excluded)", width="stretch", disabled=not excluded):
+                rerun_with({'imp_excluded': []})
+        if excluded:
+            st.caption("Excluded: " + ", ".join(f"`{f}`" for f in sorted(excluded))
+                       + ". Saved with **Save Config** and applied again when this folder is imported.")
+
+    # ------------------------------------------------------------------
     # Material model used to back out the response functions
     # ------------------------------------------------------------------
     st.divider()
-    st.header("2. Material Response Model")
+    st.header("3. Material Response Model")
     st.caption("Used to calculate the photoconductivity Δσ from the measured transmission/reflection with the Tinkham "
                "formula (thin photoexcited layer of thickness d on top of the unpumped material, index n_sub).")
     if ss.get('_model_msg'):

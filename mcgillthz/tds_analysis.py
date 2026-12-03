@@ -98,6 +98,16 @@ def get_R_tds(ref_td, ref_fft, samp_td, samp_fft, freqs_for_fit=[1, 1.7], min_fr
 
 
 
+def sig_tinkham_dT(Tc, d, n, reflection=False):
+    """
+    Complex derivative d sigma / d T of the Tinkham conductivity with respect to the complex transmission T (or
+    reflection R): -(1 + n) / (Z0 d T^2) in transmission, -2 (1 - n^2) / (Z0 d [(1 + n) + R (1 - n)]^2) in reflection.
+    """
+    if reflection:
+        return -2 * (1 - n**2) / (Z0 * d * ((1 + n) + Tc * (1 - n))**2)
+    return -(1 + n) / (Z0 * d * Tc**2)
+
+
 def sig_tinkham_err(amp, phase, d, n, reflection, amp_err, phase_err):
     """
     Error of the Tinkham conductivity, by linear propagation of independent amplitude and phase errors.
@@ -119,10 +129,7 @@ def sig_tinkham_err(amp, phase, d, n, reflection, amp_err, phase_err):
     ndarray: err(Re sigma) + 1j * err(Im sigma).
     """
     Tc = amp * np.exp(1j * phase)
-    if reflection:
-        dsig = -2 * (1 - n**2) / (Z0 * d * ((1 + n) + Tc * (1 - n))**2)
-    else:
-        dsig = -(1 + n) / (Z0 * d * Tc**2)
+    dsig = sig_tinkham_dT(Tc, d, n, reflection)
     d_amp = dsig * np.exp(1j * phase)
     d_phase = dsig * 1j * Tc
     err_re = np.sqrt((np.real(d_amp) * amp_err)**2 + (np.real(d_phase) * phase_err)**2)

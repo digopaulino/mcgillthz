@@ -574,9 +574,132 @@ def lockin_scale_factors(meta, full_scale=10.0):
     return tuple(sens.get(ch) / full_scale if sens.get(ch) is not None else None for ch in (1, 2))
 
 
+def _robust_z(x):
+    """(x - median) / (1.4826 * MAD), the robust equivalent of a z-score. NaNs are ignored."""
+    x = np.asarray(x, dtype=float)
+    med = np.nanmedian(x)
+    mad = 1.4826 * np.nanmedian(np.abs(x - med))
+    if not np.isfinite(mad) or mad == 0:
+        mad = np.nanstd(x) or 1.0
+    return (x - med) / mad
+
+
+def _amp_shift_fit(t, y, ref, n_iter=3):
+    """
+    Fits y(t) ≈ a * ref(t - dt) by linearising in dt (iterated). Returns (a, dt, residual).
+    """
+    a, dt = 1.0, 0.0
+    for _ in range(n_iter):
+        r = np.interp(t - dt, t, ref)
+        A = np.vstack([r, -np.gradient(r, t)]).T
+        (a, adt), *_ = np.linalg.lstsq(A, y, rcond=None)
+        if a == 0 or not np.isfinite(a):
+            return np.nan, np.nan, y - ref
+        dt += adt / a
+    return a, dt, y - a * np.interp(t - dt, t, ref)
+
+
+def trts_scan_quality(scans_all, scan_list, t_bg=0.3):
+    """
+    Quality metrics of every individual scan, each compared with the other scans of the same pump-probe delay (its
+    siblings). Channel 1 (E1) of the scan is fitted to the median of its siblings as a * E1_med(t - dt), which separates
+    a change of amplitude, a time shift (jitter/drift of the THz delay line) and the remaining noise.
+
+    Parameters:
+    scans_all (dict): column -> array (n_scans x 5 x n_time) of processed scans (t, E1, E2, E_ref, E_pump), all scans.
+    scan_list (list of dict): One dict per scan with 'column', 'delay', 'index' (row in scans_all[column]) and 'file'.
+    t_bg (float): Times below this value (ps) are used for the background noise. If they hold fewer than 5 points,
+                  the first 10% of the trace is used.
+
+    Returns:
+    DataFrame with one row per scan and the columns of scan_list plus:
+        'amp_pct': amplitude of E1 relative to the siblings (%), 'shift_fs': time shift relative to the siblings (fs),
+        'noise': RMS of the E1 residual after removing amplitude and shift, 'noise_E2': RMS of E2 minus the siblings'
+        median, 'bg': standard deviation of E1 and E2 before the pulse (all three relative to the peak of |E_ref|),
+        'noise_ratio', 'noise_E2_ratio', 'bg_ratio': the same divided by their median at that delay (1 = typical),
+        'z_amp', 'z_shift': robust z-scores of amplitude and shift over all scans of the data set.
+    """
+    rows = []
+    for info in scan_list:
+        S = scans_all[info['column']]
+        i = info['index']
+        t = S[i, 0]
+        pk = np.max(np.abs(np.median(S[:, 3], axis=0))) or 1.0
+        bg_mask = t < t_bg
+        if bg_mask.sum() < 5:
+            bg_mask = np.arange(len(t)) < max(5, len(t) // 10)
+        row = dict(info)
+        row['bg'] = np.sqrt(np.var(S[i, 1][bg_mask]) + np.var(S[i, 2][bg_mask])) / pk
+        if len(S) < 2:
+            row.update(amp_pct=np.nan, shift_fs=np.nan, noise=np.nan, noise_E2=np.nan)
+        else:
+            med = np.median(np.delete(S, i, axis=0), axis=0)
+            a, dt, res = _amp_shift_fit(t, S[i, 1], med[1])
+            row.update(amp_pct=100 * (a - 1), shift_fs=1000 * dt, noise=np.sqrt(np.mean(res**2)) / pk,
+                       noise_E2=np.sqrt(np.mean((S[i, 2] - med[2])**2)) / pk)
+        rows.append(row)
+    q = pd.DataFrame(rows)
+    if q.empty:
+        return q
+    for c in ['noise', 'noise_E2', 'bg']:
+        q[c + '_ratio'] = q[c] / q.groupby('column', sort=False)[c].transform('median')
+    q['z_amp'] = _robust_z(q['amp_pct'])
+    q['z_shift'] = _robust_z(q['shift_fs'])
+    return q
+
+
+def flag_trts_scans(quality, ratio_threshold=1.5, z_threshold=3.5):
+    """
+    Flags the scans of trts_scan_quality() that stand out from their siblings: noise, E2 noise or background noise more
+    than ratio_threshold times the typical value at their delay, or an amplitude change or time shift with a robust
+    z-score above z_threshold. Adds the columns 'flagged' (bool) and 'reason' (str) to a copy of the table.
+    """
+    q = quality.copy()
+    reasons = []
+    for _, r in q.iterrows():
+        why = []
+        if r['noise_ratio'] > ratio_threshold:
+            why.append(f"noise ×{r['noise_ratio']:.1f}")
+        if r['noise_E2_ratio'] > ratio_threshold:
+            why.append(f"E2 (pump-induced) noise ×{r['noise_E2_ratio']:.1f}")
+        if r['bg_ratio'] > ratio_threshold:
+            why.append(f"background noise ×{r['bg_ratio']:.1f}")
+        if abs(r['z_shift']) > z_threshold:
+            why.append(f"time shift {r['shift_fs']:+.0f} fs")
+        if abs(r['z_amp']) > z_threshold:
+            why.append(f"amplitude {r['amp_pct']:+.0f}%")
+        reasons.append(", ".join(why))
+    q['reason'] = reasons
+    q['flagged'] = q['reason'] != ''
+    return q
+
+
+def trts_delay_errors(data, z_threshold=3.5):
+    """
+    Error level of each pump-probe delay of import_trts_rawdata(): RMS over time of the standard errors of E1 and E2,
+    relative to the peak of |E_ref| (%), with robust z-scores over all delays. A delay is flagged when either z-score
+    is above z_threshold.
+
+    Returns:
+    DataFrame with 'delay', 'column', 'n_scans', 'n_excluded', 'err_E1_pct', 'err_E2_pct', 'z_E1', 'z_E2', 'flagged'.
+    """
+    rows = []
+    for f in data['files']:
+        c = f['column']
+        pk = np.max(np.abs(data['td']['ERef'][c].values)) or 1.0
+        rows.append({'delay': f['delay'], 'column': c, 'n_scans': f['n_scans'], 'n_excluded': len(f.get('excluded_files', [])),
+                     'err_E1_pct': 100 * np.sqrt(np.mean(data['td_err']['E1'][c].values**2)) / pk,
+                     'err_E2_pct': 100 * np.sqrt(np.mean(data['td_err']['E2'][c].values**2)) / pk})
+    df = pd.DataFrame(rows)
+    df['z_E1'] = _robust_z(df['err_E1_pct'])
+    df['z_E2'] = _robust_z(df['err_E2_pct'])
+    df['flagged'] = (df['z_E1'] > z_threshold) | (df['z_E2'] > z_threshold)
+    return df
+
+
 def import_trts_rawdata(folder, posfix='.d25', marker='Average', n_averages=None, max_search=100, stop_at_next=True,
                         multiply_ch1=None, multiply_ch2=None, lockin_full_scale=10.0, first_delay=None, progress_callback=None,
-                        **avg_kwargs):
+                        exclude_files=None, **avg_kwargs):
     """
     Imports a TRTS measurement taken as one average file per pump-probe delay plus its individual scans, and averages
     each delay with average_trts_scans(). Repeated delays are averaged together. Results are sorted by pump-probe delay.
@@ -596,6 +719,8 @@ def import_trts_rawdata(folder, posfix='.d25', marker='Average', n_averages=None
                   order). All delays are shifted by the same amount, delay = header delay + (first_delay - header delay
                   of the first file). If None, the delays in the headers are used as they are.
     progress_callback (callable or None): Called as progress_callback(i, n_total, filename) during import.
+    exclude_files (list of str or None): Names of scan files left out of the averages. They are still processed, so
+                  they appear in 'scans_all' and 'scan_quality'. A delay whose scans are all excluded is dropped.
     **avg_kwargs: Passed to average_trts_scans() (max_t_bg, max_time, ref_sign, window, pad_power2, subt_phase_offs,
                   subt_phase_freqs, channels, phase_err_method).
 
@@ -606,7 +731,12 @@ def import_trts_rawdata(folder, posfix='.d25', marker='Average', n_averages=None
         'td' / 'td_err': dicts of DataFrames ('E1', 'E2', 'ERef', 'EPump') with 'time' as first column,
         'fd': dict of complex DataFrames with 'freq' as first column,
         'fd_amp_err' / 'fd_phase_err': dicts of DataFrames with the standard errors in the Fourier domain,
-        'scans': dict column -> array (n_scans x 5 x n_time) of processed individual scans,
+        'scans': dict column -> array (n_scans x 5 x n_time) of processed individual scans used in the averages,
+        'scans_all': the same with every scan, excluded ones included (also for delays dropped by the exclusions),
+        'scan_list': list of dicts, one per scan file ('file', 'average_file', 'delay', 'column', 'index' in
+                     scans_all[column], 'excluded'),
+        'scan_quality': DataFrame of trts_scan_quality() for all scans,
+        'exclude_requested': sorted list of the requested exclusions, 'excluded_files': those that were found,
         'raw_mean': dict column -> array (n_columns x n_time), mean of the raw files without processing,
         'files': list of dicts describing the files used for each delay,
         'warnings': list of str.
@@ -676,29 +806,54 @@ def import_trts_rawdata(folder, posfix='.d25', marker='Average', n_averages=None
     if not groups:
         raise ValueError("No usable data found.")
 
-    delays = np.array(sorted(groups.keys()))
-    columns = [f'{d:g}' for d in delays]
-
     lengths = {g['raw'][0].shape[1] for g in groups.values()}
     if len(lengths) > 1:
         raise ValueError(f"Scans have different numbers of time points: {sorted(lengths)}")
 
+    exclude = set(exclude_files or [])
     td, td_err, fd, fd_amp_err, fd_phase_err, scans, raw_mean, files = {}, {}, {}, {}, {}, {}, {}, []
+    scans_all, scan_list, excluded_found = {}, [], []
     names = ['E1', 'E2', 'ERef', 'EPump']
     results = {}
-    for d, col in zip(delays, columns):
+    for d in sorted(groups.keys()):
+        col = f'{d:g}'
         g = groups[d]
-        results[col] = average_trts_scans(g['raw'], multiply_ch1=g['m1'], multiply_ch2=g['m2'], **avg_kwargs)
+        scan_files = sum([f['scan_files'] for f in g['files']], [])
+        avg_file_of = {sf: f['average_file'] for f in g['files'] for sf in f['scan_files']}
+        keep = [sf not in exclude for sf in scan_files]
+        res_all = average_trts_scans(g['raw'], multiply_ch1=g['m1'], multiply_ch2=g['m2'], **avg_kwargs)
+        scans_all[col] = res_all['scans']
+        scan_list += [{'file': sf, 'average_file': avg_file_of[sf], 'delay': d, 'column': col, 'index': i, 'excluded': not k}
+                      for i, (sf, k) in enumerate(zip(scan_files, keep))]
+        excl_here = [sf for sf, k in zip(scan_files, keep) if not k]
+        excluded_found += excl_here
+        if not any(keep):
+            warnings_list.append(f"Delay {col} ps: all {len(scan_files)} scans excluded, delay left out.")
+            continue
+        if all(keep):
+            results[col] = res_all
+        else:
+            sel = lambda lst: [v for v, k in zip(lst, keep) if k]
+            results[col] = average_trts_scans(sel(g['raw']), multiply_ch1=sel(g['m1']), multiply_ch2=sel(g['m2']), **avg_kwargs)
         scans[col] = results[col]['scans']
         raw_mean[col] = results[col]['raw_mean']
         if len(g['files']) > 1:
             warnings_list.append(f"Delay {col} ps measured {len(g['files'])} times; all scans averaged together.")
-        files.append({'delay': d, 'column': col, 'n_scans': len(g['raw']),
+        files.append({'delay': d, 'column': col, 'n_scans': int(sum(keep)), 'n_total': len(scan_files),
                       'average_files': [f['average_file'] for f in g['files']],
-                      'scan_files': sum([f['scan_files'] for f in g['files']], []),
+                      'scan_files': [sf for sf, k in zip(scan_files, keep) if k], 'excluded_files': excl_here,
                       'header': g['files'][0]['header'], 'fields': g['files'][0]['fields'],
                       'sensitivity': [f['sensitivity'] for f in g['files']], 'factors': [f['factors'] for f in g['files']],
                       'header_delays': [f['header_delay'] for f in g['files']]})
+
+    if not files:
+        raise ValueError("All scans are excluded.")
+    missing = exclude - set(excluded_found)
+    if missing:
+        warnings_list.append(f"{len(missing)} excluded file(s) not found in this data set: {', '.join(sorted(missing))}")
+    delays = np.array([f['delay'] for f in files])
+    columns = [f['column'] for f in files]
+    scan_quality = trts_scan_quality(scans_all, scan_list, t_bg=avg_kwargs.get('max_t_bg', 0.3))
 
     time = results[columns[0]]['time']
     freq = results[columns[0]]['freq']
@@ -712,6 +867,8 @@ def import_trts_rawdata(folder, posfix='.d25', marker='Average', n_averages=None
     return {'delays': delays, 'columns': columns, 'delay_offset': delay_offset,
             'first_file': entries[0]['file'], 'first_file_header_delay': first_meta['pump_time'], 'td': td, 'td_err': td_err, 'fd': fd,
             'fd_amp_err': fd_amp_err, 'fd_phase_err': fd_phase_err, 'scans': scans, 'raw_mean': raw_mean,
+            'scans_all': scans_all, 'scan_list': scan_list, 'scan_quality': scan_quality,
+            'exclude_requested': sorted(exclude), 'excluded_files': excluded_found,
             'files': files, 'warnings': warnings_list}
 
 
