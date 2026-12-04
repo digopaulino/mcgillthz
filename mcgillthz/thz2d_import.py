@@ -15,6 +15,8 @@ File layout (see the README of 2DTHzCode):
   calibration``), so no calibration file is needed. Exports of the post-processing tab also have the
   pulse-A leak removed from AB (header field ``Leak subtraction``, and the removed leak in
   ``NAME_leak.csv``), so no leak subtraction is needed either.
+* the values are fractions of (I+ - I-)/(I+ + I-); ``THzExpNew`` converts them to % on loading, the
+  unit of the old LabVIEW data.
 * leaked background: when it was measured, AB was saved with it subtracted. ``PREFIX_bg.csv``,
   ``PREFIX_1_bg.csv`` ... ``PREFIX_avg_bg.csv`` hold four rows (subtracted background, measured NL,
   A and B of the background block): the raw AB is ``AB + row 1``. Exports moved these files into a
@@ -214,21 +216,48 @@ def _a_peak_slope(A, t, delays):
 
 
 # ----------------------------------------------------------------------------- the experiment class
+PERCENT = 100.0
+
+TIME_CONVENTIONS = {
+    'steady': 'Steady nonlinearity: a larger tau moves pulse A back in time, away from pulse B; t = lab probe time',
+    'moving': 'Moving nonlinearity: a larger tau moves pulse A (and the nonlinearity) to later probe times; '
+              't = lab probe time - tau, so pulse A and the nonlinearity stay put',
+}
+
+
+def moving_frame_axis(t, taus):
+    """The probe-time axis t' = t - tau that holds every delay: the lab axis t (uniform), extended with its own
+    step so that t - tau fits for the largest and smallest tau."""
+    dt = float(t[1] - t[0])
+    n_before = int(np.ceil(max(float(np.max(taus)), 0.0) / dt - 1e-9))
+    n_after = int(np.ceil(max(-float(np.min(taus)), 0.0) / dt - 1e-9))
+    return t[0] + dt * np.arange(-n_before, len(t) + n_after)
+
+
+def to_moving_frame(arr, t, taus, t_new):
+    """Rows of ``arr`` (one per tau, on the lab axis t) moved to t' = t - tau on ``t_new``: the value at t' is
+    the measured value at t = t' + tau (linear interpolation; 0 outside the measured window)."""
+    out = np.zeros((arr.shape[0], len(t_new)))
+    for i, tau in enumerate(taus):
+        out[i] = np.interp(t_new + tau, t, arr[i], left=0.0, right=0.0)
+    return out     # the program saves fractions of (I+ - I-)/(I+ + I-); the analysis works in % (as the old data)
+
+
 class THzExpNew(THzExp):
     """A 2D THz scan from the thz2d acquisition program, with the attributes of ``THzExp``.
+
+    Everything that is available is loaded: the A, B and AB files, the leaked-background file and,
+    for an export of the post-processing tab, the leak it removed (``NAME_leak.csv``). The values are
+    converted from fractions to % (as in the old LabVIEW data). ``A``, ``B``, ``AB`` and ``NL`` start
+    as the *processed* data, with the leaked background and the leak removed; ``set_view`` puts
+    either of them back, and ``channel_view`` returns any combination without changing the scan.
 
     Parameters
     ----------
     name : str
         Any file of the scan (``NAME_AB.csv``, ``NAME_A.csv`` ...) or its base path ``NAME``.
-    remove_background : bool
-        True: AB and NL with the leaked background removed. False: raw AB and NL (the background
-        added back, or left in). Needs the background file when the AB file differs from the choice;
-        without it the data are used as saved and ``background_note`` says so.
     background_file : str, optional
         The ``_bg.csv`` file to use; by default it is found with ``find_thz2d_background``.
-    add_leak_back : bool
-        Add the leak removed by the post-processing export (``NAME_leak.csv``) back to AB and NL.
     zero : 'header' or 'AB max'
         'header': t = 0 at the header's time-zero pixel, τ = 0 at the stage's Δτ = 0.
         'AB max': t and τ zeroed at the largest |AB| (as ``THzExp`` does for the old data).
@@ -236,13 +265,25 @@ class THzExpNew(THzExp):
         'file': τ is the delay of the file ('Stage start time' + n · step). 'flipped': τ = -delay.
         'auto': the sign for which pulse A arrives at t ≈ -τ, as in the old (LabVIEW) data, so the
         defaults and sign conventions of the analysis are the same for both.
+    time_convention : 'steady' or 'moving'
+        'steady' (steady nonlinearity): τ as given by ``tau_sign``; with 'auto', a larger τ moves
+        pulse A back in time (t ≈ -τ), away from pulse B, and the probe time t is the lab time.
+        'moving' (moving nonlinearity): τ is flipped, so a larger τ moves pulse A (and the nonlinear
+        signal) to later probe times (t ≈ +τ), and the probe time becomes t' = t - τ, which keeps
+        pulse A and the nonlinearity at the same t' for every τ (pulse B then moves, to t' = -τ).
+        Each delay's trace is shifted onto a longer t' grid with the same step (linear interpolation;
+        zero where that delay was not measured). The leaked background, a single trace in lab time,
+        is shifted the same way for every delay; ``bg_df`` keeps it in lab time.
     """
 
-    def __init__(self, name, remove_background=True, background_file=None, add_leak_back=False,
-                 zero='header', tau_sign='auto', time_window_pct=0.75, verbose=True):
+    def __init__(self, name, background_file=None, zero='header', tau_sign='auto', time_convention='steady',
+                 time_window_pct=0.75, verbose=True):
+        if time_convention not in TIME_CONVENTIONS:
+            raise ValueError(f"time_convention must be one of {list(TIME_CONVENTIONS)}, not {time_convention!r}")
         self.base = thz2d_base(name)
         self.name = self.base
         self.calibration_file = None
+        self.units = '%'
 
         headers, data = {}, {}
         for ch in CHANNELS:
@@ -256,48 +297,48 @@ class THzExpNew(THzExp):
         if len(widths) != 1:
             raise ValueError(f'the A, B and AB files have different numbers of pixels: {sorted(widths)}')
         n = min(d.shape[0] for d in data.values())       # a stopped repetition may differ by a row
-        A, B, AB = (data[ch][:n].astype(float) for ch in CHANNELS)
+        A, B, AB = (PERCENT * data[ch][:n].astype(float) for ch in CHANNELS)
         L = AB.shape[1]
         self.header = headers['AB']
         if 'Time zero pixel' not in self.header:
             raise ValueError(f'{os.path.basename(self.base)}_AB.csv does not have a thz2d header '
                              '(no "Time zero pixel"): use the old-data GUIs / THzExp for it')
 
-        # --- leaked background
+        # --- leaked background: the processed AB has it removed
         self.bg_removed_in_file = background_removed_in_file(self.header)
         self.background_file = background_file or find_thz2d_background(self.base, self.header)
         self.bg_header, self.bg_rows = {}, None
         if self.background_file:
             self.bg_header, rows = read_thz2d_csv(self.background_file)
             if rows.ndim == 2 and rows.shape[0] >= 1 and rows.shape[1] == L:
-                self.bg_rows = rows
+                self.bg_rows = PERCENT * rows
         self.bg_profile = self.bg_rows[0].copy() if self.bg_rows is not None else None
         self.has_background = self.bg_profile is not None
-        self.background_removed = self.bg_removed_in_file
-        if remove_background != self.bg_removed_in_file:
-            if self.has_background:
-                AB = AB + (self.bg_profile if not remove_background else -self.bg_profile)
-                self.background_removed = bool(remove_background)
-                self.background_note = ('background added back (raw data)' if not remove_background
-                                        else 'background subtracted here (the file had it in)')
-            elif self.bg_removed_in_file:
-                self.background_note = 'background removed (as saved); its file was not found, so it cannot be added back'
-            else:
-                self.background_note = 'no leaked background was measured for this scan'
-        elif not self.bg_removed_in_file and not self.has_background:
-            self.background_note = 'no leaked background was measured for this scan'
+        if self.has_background and not self.bg_removed_in_file:
+            AB = AB - self.bg_profile                       # saved with it in: remove it here
+        if self.has_background:
+            self.background_note = ('removed (as saved)' if self.bg_removed_in_file
+                                    else 'removed here (the file was saved with it in)')
+        elif self.bg_removed_in_file:
+            self.background_note = 'removed (as saved); its file was not found, so it cannot be shown'
         else:
-            self.background_note = ('background removed (as saved)' if remove_background
-                                    else 'raw data (as saved)')
+            self.background_note = 'none measured for this scan'
 
-        # --- leak removed by the post-processing export
+        # --- leak removed by the post-processing export (already out of the AB file)
         self.leak_file = f'{self.base}_leak.csv' if os.path.isfile(f'{self.base}_leak.csv') else None
-        self.leak_added_back = False
-        if add_leak_back and self.leak_file:
-            _, leak = read_thz2d_csv(self.leak_file)
-            if leak.shape[1] == L and leak.shape[0] >= n:
-                AB = AB + leak[:n]
-                self.leak_added_back = True
+        leak = None
+        if self.leak_file:
+            _, lk = read_thz2d_csv(self.leak_file)
+            if lk.ndim == 2 and lk.shape[1] == L and lk.shape[0] >= n:
+                leak = PERCENT * lk[:n]
+        self.has_leak = leak is not None
+        self.leak_method = str(self.header.get('Leak subtraction', '')).split(';')[0].strip()
+        if self.has_leak:
+            self.leak_note = f'removed by the export ({self.leak_method or "leak subtraction"})'
+        elif self.leak_method and not self.leak_method.lower().startswith('none'):
+            self.leak_note = 'removed by the export; its leak file was not found, so it cannot be shown'
+        else:
+            self.leak_note = 'not removed (no leak subtraction in this file)'
 
         # --- axes
         ps_px = _num(self.header, 'Time axis calibration (ps/px)', 0.01)
@@ -324,6 +365,8 @@ class THzExpNew(THzExp):
         order = np.argsort(taus, kind='stable')
         taus = taus[order]
         A, B, AB = A[order], B[order], AB[order]
+        if leak is not None:
+            leak = leak[order]
         self.base_tau_step = abs(step_fs) / 1000.0
         self.tau_step = self.base_tau_step
 
@@ -344,15 +387,39 @@ class THzExpNew(THzExp):
             self.t0_index = int(np.argmin(np.abs(t)))
             self.tau0_index = int(np.argmin(np.abs(taus)))
         self.zero = zero
+        t_lab = t
+        bg_2d = np.tile(self.bg_profile, (len(taus), 1)) if self.has_background else None    # (n_tau, n_time)
 
-        self.A, self.B, self.AB = to_df(A, t, taus), to_df(B, t, taus), to_df(AB, t, taus)
-        self.NL = to_df(AB - A - B, t, taus)
+        # --- time convention: moving nonlinearity = flip τ and follow pulse A (t' = t - τ)
+        self.time_convention = time_convention
+        if time_convention == 'moving':
+            taus = -taus[::-1]
+            A, B, AB = A[::-1], B[::-1], AB[::-1]
+            leak = leak[::-1] if leak is not None else None
+            bg_2d = bg_2d[::-1] if bg_2d is not None else None
+            t_new = moving_frame_axis(t, taus)
+            A, B, AB = (to_moving_frame(arr, t, taus, t_new) for arr in (A, B, AB))
+            leak = to_moving_frame(leak, t, taus, t_new) if leak is not None else None
+            bg_2d = to_moving_frame(bg_2d, t, taus, t_new) if bg_2d is not None else None
+            t = t_new
+            self.t0_index = int(np.argmin(np.abs(t)))
+            self.tau0_index = int(np.argmin(np.abs(taus)))
+            self.tau_sign = -self.tau_sign
+
+        self.A, self.B = to_df(A, t, taus), to_df(B, t, taus)
+        self._AB_processed = to_df(AB, t, taus)
+        self._leak_tt = leak.T if leak is not None else None          # (n_time, n_tau), like the DataFrames
+        self._bg_tt = bg_2d.T if bg_2d is not None else None
+        self.leak_df = to_df(leak, t, taus) if leak is not None else None
         self.bg_df = None
         if self.bg_rows is not None:
-            self.bg_df = pd.DataFrame({'time': t})
+            self.bg_df = pd.DataFrame({'time': t_lab})                # the background block, in lab time
             for i, r in enumerate(self.bg_rows[:len(BG_ROWS)]):
                 self.bg_df[BG_ROWS[i]] = r
 
+        self.view = {'background': False, 'leak': False}
+        self.AB = self.channel_view('AB')
+        self.NL = self.channel_view('NL')
         self.metadata = self._make_metadata(n)
 
         self.ft_data = None
@@ -364,68 +431,71 @@ class THzExpNew(THzExp):
 
     def _make_metadata(self, n):
         h = self.header
-        md = {
+        return {
             'scans': n,
             'step': _num(h, 'Delay step size (fs)') / 1000.0,
             'time_cal': _num(h, 'Time axis calibration (ps/px)'),
             'stage1': _num(h, 'Stage 1'),
             'stage2': _num(h, 'Stage 2'),
             'notes': h.get('Notes', ''),
+            'units': '% of (I+ - I-)/(I+ + I-) (the files hold fractions; x100 on loading)',
+            'time convention': TIME_CONVENTIONS[self.time_convention],
             'tau = ': '-(stage delay)' if self.tau_sign < 0 else '+(stage delay)',
+            't = ': 'lab probe time' if self.time_convention == 'steady' else 'lab probe time - tau',
             'zero': 'file header (time-zero pixel, stage dtau = 0)' if self.zero != 'AB max' else 'largest |AB|',
             'leaked background': self.background_note,
             'background file': os.path.basename(self.background_file) if self.background_file else 'none',
+            'pulse-A leak': self.leak_note,
+            'leak file': os.path.basename(self.leak_file) if self.leak_file else 'none',
+            'data shown': self.view_note(),
         }
-        if self.leak_file:
-            md['export leak'] = ('added back from ' if self.leak_added_back else 'removed (as saved); file ') \
-                + os.path.basename(self.leak_file)
-        return md
 
-    def channel_with_background(self, ch='NL', removed=True):
-        """A copy of AB or NL with the leaked background removed (True) or in (False), whatever the
-        loaded choice; A and B are returned unchanged. Without a background file: the loaded data."""
-        df = getattr(self, ch).copy()
-        if ch not in ('AB', 'NL') or not self.has_background or removed == self.background_removed:
-            return df
+    def channel_view(self, ch='NL', background=False, leak=False):
+        """A copy of A, B, AB or NL, processed (default) or with the leaked background and/or the export's
+        leak put back (only those that are available; A and B never change)."""
+        if ch in ('A', 'B'):
+            return getattr(self, ch).copy()
+        df = self._AB_processed.copy()
         cols = df.columns[1:]
-        delta = self.bg_profile if not removed else -self.bg_profile
-        df[cols] = df[cols].values + delta[:, np.newaxis]
+        vals = df[cols].values
+        if ch == 'NL':
+            vals = vals - self.A[cols].values - self.B[cols].values
+        if background and self.has_background:
+            vals = vals + self._bg_tt
+        if leak and self.has_leak:
+            vals = vals + self._leak_tt
+        df[cols] = vals
         return df
 
-    def set_background(self, removed):
-        """Switch AB and NL in place between background removed (True) and raw (False). Returns False
-        (and changes nothing) when there is no background file to do it with."""
-        removed = bool(removed)
-        if removed == self.background_removed:
-            return True
-        if not self.has_background:
-            return False
-        self.AB = self.channel_with_background('AB', removed)
-        self.NL = self.channel_with_background('NL', removed)
-        self.background_removed = removed
-        if removed == self.bg_removed_in_file:
-            self.background_note = 'background removed (as saved)' if removed else 'raw data (as saved)'
-        else:
-            self.background_note = ('background added back (raw data)' if not removed
-                                    else 'background subtracted here (the file had it in)')
-        self.metadata['leaked background'] = self.background_note
-        return True
+    def set_view(self, background=False, leak=False):
+        """Switch AB and NL in place: processed (default), or with the leaked background and/or the leak
+        present again. A component that is not available stays out."""
+        self.view = {'background': bool(background) and self.has_background, 'leak': bool(leak) and self.has_leak}
+        self.AB = self.channel_view('AB', **self.view)
+        self.NL = self.channel_view('NL', **self.view)
+        if hasattr(self, 'metadata'):
+            self.metadata['data shown'] = self.view_note()
+
+    @property
+    def is_processed(self):
+        return not (self.view['background'] or self.view['leak'])
+
+    def view_note(self):
+        present = [n for k, n in (('background', 'leaked background'), ('leak', 'pulse-A leak')) if self.view[k]]
+        return 'processed' if not present else ' and '.join(present) + ' present'
 
     def summary(self):
         print(f"Experiment: {self.name}")
         print(f"Notes: {self.metadata.get('notes', '')}")
-        print(f"Channels: AB ({self.AB.shape}), A ({self.A.shape}), B ({self.B.shape}), NL ({self.NL.shape})")
-        print(f"Leaked background: {self.background_note}")
+        print(f"Channels (%): AB ({self.AB.shape}), A ({self.A.shape}), B ({self.B.shape}), NL ({self.NL.shape})")
+        print(f"Leaked background: {self.background_note}; pulse-A leak: {self.leak_note}")
 
 
 def load_thz2d_scan(name, config=None, **kwargs):
-    """``THzExpNew`` with the loading options of an analysis config dict (keys ``bg_removed``,
-    ``add_leak_back``, ``zero_reference``, ``tau_sign``); keyword arguments override them."""
+    """Processed ``THzExpNew`` with the loading options of an analysis config dict (keys ``zero_reference``,
+    ``time_convention`` and ``tau_sign``); keyword arguments override them."""
     cfg = dict(config or {})
-    opts = dict(remove_background=bool(cfg.get('bg_removed', True)),
-                add_leak_back=bool(cfg.get('add_leak_back', False)),
-                zero=cfg.get('zero_reference', 'header'),
-                tau_sign=cfg.get('tau_sign', 'auto'),
-                verbose=False)
+    opts = dict(zero=cfg.get('zero_reference', 'header'), tau_sign=cfg.get('tau_sign', 'auto'),
+                time_convention=cfg.get('time_convention', 'steady'), verbose=False)
     opts.update(kwargs)
     return THzExpNew(name, **opts)

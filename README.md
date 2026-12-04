@@ -45,14 +45,14 @@ All GUIs are built with Streamlit and live in the *GUIs/* folder. After running 
 
 The 2D THz GUIs come in two sets, one for each acquisition program:
 
-* *GUIs/2D_new/* - for data taken with the new Python acquisition program (2DTHzCode, `thz2d`). Its files are already intensity-calibrated, and the scans exported from its post-processing tab (`PREFIX_avg_cor_AB.csv` ...) already have the leak removed, so these GUIs have no calibration or leak-subtraction step. They read the time axis and delays from the file header, and find the leaked-background file (`PREFIX_..._bg.csv`, next to the data or in its `raw_files` folder) so you can see the data with or without the background. Launchers: `run_<GUI name>`.
+* *GUIs/2D_new/* - for data taken with the new Python acquisition program (2DTHzCode, `thz2d`). Its files are already intensity-calibrated, and the scans exported from its post-processing tab (`PREFIX_avg_cor_AB.csv` ...) already have the leak removed, so these GUIs have no calibration or leak-subtraction step. They read the time axis and delays from the file header, and always load what is available: the leaked-background file (`PREFIX_..._bg.csv`, next to the data or in its `raw_files` folder) and the export's leak (`NAME_leak.csv`). The data are shown processed by default; tab 2 of `2DAnalysisGUI` can show them with the background and/or the leak still present. The program saves fractions of (I+ − I−)/(I+ + I−); they are converted to % on loading, as in the old data. On loading, `2DAnalysisGUI` asks for a time convention: *Steady nonlinearity* (as the old GUIs: a larger τ moves pulse A back in time, away from pulse B) or *Moving nonlinearity* (τ flipped, so pulse A and the nonlinear signal move to later probe times, and the probe time becomes t − τ so they stay put). Every following tab, and the batch / temperature / field GUIs through `analysis_config.json`, use the convention chosen. Launchers: `run_<GUI name>`.
 * *GUIs/2D_old/* - for data taken with the old LabVIEW program. Launchers: `run_<GUI name>_old`.
 
 | GUI | New | Old | What it does |
 |---|---|---|---|
 | `2DCalibrationGUI` | | ✓ | Generates the calibration file for the 2D THz setup (the new program calibrates while measuring). |
 | `2DAverageGUI` | | ✓ | Batch phase-flip correction, averaging and merging of 2D THz scans (the new program does this in its post-processing tab). |
-| `2DAnalysisGUI` | ✓ | ✓ | Full analysis of a single 2D THz scan: import, leaked-channel subtraction (old) or leaked-background view (new), individual FFTs and THz-TDS, windowing, 2D FFT and filtering, with PDF report export. |
+| `2DAnalysisGUI` | ✓ | ✓ | Full analysis of a single 2D THz scan: import, leaked-channel subtraction (old) or processed/unprocessed view (new), individual FFTs and THz-TDS, windowing, 2D FFT and filtering, with PDF report export. |
 | `2DBatchAnalysisGUI` | ✓ | ✓ | Analyzes and compares a batch of 2D THz scans against any parameter. |
 | `2DFieldScanGUI` | ✓ | ✓ | Compares 2D THz scans taken at different THz field strengths. |
 | `2DTempScanGUI` | ✓ | ✓ | Compares 2D THz scans taken at different temperatures. |
@@ -78,7 +78,7 @@ In the *mcgillthz/* folder, the separate files are organized as follows:
 - trts_analysis.py - All functions needed for 2D time-resolved THz spectroscopy.
 - basic_plots.py - Basic functions to do quick standard plots and some interactive plots, including 2D color plots and plots with a slider to help visualizing different pump-probe time delays.
 - twodim_analysis.py - All functions and classes needed to do 2D coherent THz spectroscopy (leak subtraction, windowing, 2D FFTs, filtering, calibration and channel-flip correction).
-- thz2d_import.py - Reads 2D THz scans from the new acquisition program (`THzExpNew`, same structure as `THzExp`), including the leaked background and the export's leak.
+- thz2d_import.py - Reads 2D THz scans from the new acquisition program (`THzExpNew`, same structure as `THzExp`), including the leaked background and the export's leak, in %.
 - scripts/ - Standalone scripts (frequency-domain averaging and 2D calibration) meant to be copied next to the data and edited.
 
 The other folders are:

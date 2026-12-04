@@ -34,7 +34,14 @@ st.title("2D THz Spectroscopy Analysis (Interactive) · data from the new acquis
 
 # --- INITIALIZE PARAMETER STATES ---
 # How the scan files are read (also used by the batch / temperature / field GUIs through analysis_config.json)
-LOADING_KEYS = ['bg_removed', 'add_leak_back', 'zero_reference', 'tau_sign']
+LOADING_KEYS = ['zero_reference', 'time_convention']
+LEGACY_KEYS = ['tau_sign', 'bg_removed', 'add_leak_back']        # in older configs; no longer used
+# Parameters in the t / tau coordinates (or their frequencies) of one time convention: a config saved with the
+# other convention does not set them
+CONVENTION_KEYS = ['t1_min_t', 't1_max_t', 'fft_min_time', 'fft_max_time', 'win_min_time', 'win_max_time',
+                   'win_flat_tau_start', 'win_flat_tau_end', 'win_min_tau', 'win_max_tau',
+                   'win_t_base_min', 'win_t_base_max', 'gauss_center_t', 'gauss_center_tau',
+                   't7_fft_min_t', 't7_fft_max_t']
 
 ANALYSIS_KEYS = LOADING_KEYS + [
     'fft_window_type', 'fft_min_time', 'fft_max_time', 'fft_pad_p2',
@@ -62,10 +69,8 @@ def get_formatted_config_dict(state):
     return config_data
 
 static_defaults = {
-    'bg_removed': True,
-    'add_leak_back': False,
     'zero_reference': 'header',
-    'tau_sign': 'auto',
+    'time_convention': 'steady',
     't1_min_t': -9.0,
     't1_max_t': 10.0,
     't1_vmax': 0.1,
@@ -553,7 +558,7 @@ def get_interactions(chi_id, nuA, nuB, label_prefix, color):
 # --- LAYOUT: TABS ---
 tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
     "1. Import & 2x2 Grid", 
-    "2. Leaked Background", 
+    "2. Leaked Background & Leak", 
     "3. Individual FFTs (TDS)", 
     "4. Windowing", 
     "5. 2D FFT",
@@ -571,7 +576,8 @@ with tab1:
     st.caption("Select any file of a scan written by the new acquisition program: an export of its post-processing tab "
                "(e.g. `PREFIX_avg_cor_AB.csv`), the average (`PREFIX_avg_AB.csv`) or one repetition (`PREFIX_AB.csv`, "
                "`PREFIX_1_AB.csv` …). These files are already intensity-calibrated, and the exports already have the "
-               "leak removed, so this GUI has no calibration or leak-subtraction step.")
+               "leak removed, so this GUI has no calibration or leak-subtraction step. The program saves fractions; "
+               "they are converted to % on loading, as in the old data.")
     col_btn, col_path = st.columns([1, 4])
     with col_btn:
         if st.button("📁 Browse Data File", width="stretch"):
@@ -585,16 +591,9 @@ with tab1:
         st.text_input("Base Experiment Path", value=st.session_state.base_name, disabled=True)
 
     st.subheader("Loading Options")
-    c1, c2, c3, c4 = st.columns(4)
-    st.session_state['bg_removed'] = c1.checkbox(
-        "Remove the leaked background", value=bool(st.session_state['bg_removed']),
-        help="Checked: AB and NL with the measured leaked background subtracted (as the acquisition program saves "
-             "them). Unchecked: the raw data, with the background added back from the PREFIX_..._bg.csv file "
-             "(found next to the data or in its raw_files folder). You can also switch on Tab 2.")
-    st.session_state['add_leak_back'] = c2.checkbox(
-        "Add the export's leak back", value=bool(st.session_state['add_leak_back']),
-        help="Only for exports of the post-processing tab that wrote NAME_leak.csv: adds the subtracted pulse-A leak "
-             "back to AB and NL, to see the data before the leak subtraction.")
+    st.caption("Everything available is loaded: the data, the leaked background and the export's leak. The data start "
+               "processed (both removed); see them with either still present on Tab 2. Values are in %.")
+    c3, c4 = st.columns(2)
     zero_opts = ['header', 'AB max']
     st.session_state['zero_reference'] = c3.selectbox(
         "Time zeros (t = 0, τ = 0)", options=zero_opts,
@@ -602,13 +601,16 @@ with tab1:
         format_func=lambda o: "From the file header" if o == 'header' else "At the largest |AB| (old GUIs)",
         help="From the file header: t = 0 at its time-zero pixel, τ = 0 at the stage's Δτ = 0. "
              "At the largest |AB|: both are moved to the maximum of |AB|, as the old GUIs did.")
-    sign_opts = ['auto', 'file', 'flipped']
-    st.session_state['tau_sign'] = c4.selectbox(
-        "Sign of τ", options=sign_opts,
-        index=sign_opts.index(st.session_state['tau_sign']) if st.session_state['tau_sign'] in sign_opts else 0,
-        format_func=lambda o: {'auto': "Auto: A arrives at t = −τ", 'file': "τ = stage delay", 'flipped': "τ = −stage delay"}[o],
-        help="Auto picks the sign for which pulse A arrives at t ≈ −τ, the convention of the old data, so that the "
-             "windows and frequency signs mean the same for both.")
+    conv_opts = ['steady', 'moving']
+    st.session_state['time_convention'] = c4.selectbox(
+        "Time Convention", options=conv_opts,
+        index=conv_opts.index(st.session_state['time_convention']) if st.session_state['time_convention'] in conv_opts else 0,
+        format_func=lambda o: {'steady': "Steady nonlinearity", 'moving': "Moving nonlinearity"}[o],
+        help="Steady nonlinearity: a larger τ moves pulse A back in time, away from pulse B; t is the lab probe time "
+             "(as in the old GUIs). Moving nonlinearity: τ is flipped, so a larger τ moves pulse A (and the "
+             "nonlinear signal) to later probe times, and the probe time becomes t − τ, which keeps pulse A and the "
+             "nonlinearity at the same t for every τ (pulse B moves instead). Every following tab uses the convention "
+             "chosen here; reload to change it.")
 
     c5, c6, c7 = st.columns(3)
     st.session_state['t1_min_t'] = c5.number_input("Min t (ps)", value=float(st.session_state['t1_min_t']), step=1.0)
@@ -633,38 +635,48 @@ with tab1:
                 scan.no_bg = scan.NL.copy()
                 st.session_state.scan = scan
 
+                # Defaults from the data (the time and delay ranges depend on the time convention)
+                taus = scan.NL.columns[1:].astype(float)
+                ts = scan.NL['time'].values
+                max_tau, min_tau = float(taus.max()), float(taus.min())
+                max_t, min_t = float(ts.max()), float(ts.min())
+                dynamic = {
+                    't1_min_t': min_t, 't1_max_t': max_t, 'fft_min_time': min_t, 'fft_max_time': max_t,
+                    'win_min_time': min_t, 'win_max_time': max_t, 'win_min_tau': min_tau, 'win_max_tau': max_tau,
+                    'win_flat_tau_end': max_tau - 1.0,
+                    't1_vmax': float(np.max(np.abs(scan.NL.drop(columns='time').values))),
+                }
+
                 if os.path.exists(config_path):
                     try:
                         with open(config_path, 'r') as f:
                             cfg = json.load(f)
+                        cfg_conv = cfg.get('time_convention', 'steady')       # older configs: the steady one
+                        same_conv = cfg_conv == scan.time_convention
                         for k, v in cfg.items():
                             if k in ['plotting', 'active', 'active_plotting', 'plotting_settings'] and isinstance(v, dict):
                                 for pk, pv in v.items():
-                                    st.session_state[pk] = pv
-                            elif k not in LOADING_KEYS:      # the loading options stay as chosen above
+                                    if same_conv or pk not in CONVENTION_KEYS:
+                                        st.session_state[pk] = pv
+                            elif k in LOADING_KEYS or k in LEGACY_KEYS:  # the loading options stay as chosen above
+                                continue
+                            elif same_conv or k not in CONVENTION_KEYS:
                                 st.session_state[k] = v
-                        st.success("Loaded saved parameters from `analysis_config.json`.")
+                        if same_conv:
+                            st.success("Loaded saved parameters from `analysis_config.json`.")
+                        else:
+                            for k in CONVENTION_KEYS:
+                                st.session_state[k] = dynamic.get(k, static_defaults[k])
+                            st.session_state['load_msg'] = (
+                                f"`analysis_config.json` was saved with the {cfg_conv}-nonlinearity "
+                                f"convention: its other parameters were loaded, but its time / delay ranges, windows and "
+                                f"filter centres were not (they are in the other coordinates). Defaults from the data are "
+                                f"used for them; saving the parameters will store this convention.")
                     except Exception as e:
                         st.warning(f"Error loading config: {e}")
                 else:
-                    taus = scan.NL.columns[1:].astype(float)
-                    ts = scan.NL['time'].values
-                    max_tau, min_tau = float(taus.max()), float(taus.min())
-                    max_t, min_t = float(ts.max()), float(ts.min())
-
-                    st.session_state['t1_min_t'] = min_t
-                    st.session_state['t1_max_t'] = max_t
-                    st.session_state['fft_min_time'] = min_t
-                    st.session_state['fft_max_time'] = max_t
-
-                    st.session_state['win_min_time'] = min_t
-                    st.session_state['win_max_time'] = max_t
-                    st.session_state['win_min_tau'] = min_tau
-                    st.session_state['win_max_tau'] = max_tau
-                    st.session_state['win_flat_tau_end'] = max_tau - 1.0
-
-                    st.session_state['t1_vmax'] = float(np.max(np.abs(scan.NL.drop(columns='time').values)))
-
+                    for k, v in dynamic.items():
+                        st.session_state[k] = v
                     st.session_state['load_msg'] = "No config found. Dynamic defaults applied from dataset."
 
                 # Clear previous plots and results on new load
@@ -687,8 +699,9 @@ with tab1:
         if st.session_state.get('load_msg'):
             st.info(st.session_state.pop('load_msg'))
         st.markdown(f"**Loaded:** `{os.path.basename(scan_t1.name)}` · {scan_t1.NL.shape[1] - 1} delays × "
-                    f"{scan_t1.NL.shape[0]} pixels · leaked background: *{scan_t1.background_note}*"
-                    + (" · export leak added back" if getattr(scan_t1, 'leak_added_back', False) else ""))
+                    f"{scan_t1.NL.shape[0]} pixels · values in % · data: *{scan_t1.view_note()}* · "
+                    f"time convention: *{'moving nonlinearity (t → t − τ)' if scan_t1.time_convention == 'moving' else 'steady nonlinearity'}*  \n"
+                    f"Leaked background: *{scan_t1.background_note}* · pulse-A leak: *{scan_t1.leak_note}*")
         with st.expander("📄 Data File Header (Metadata)", expanded=False):
             st.json(scan_t1.metadata)
             st.json(scan_t1.header)
@@ -697,18 +710,18 @@ with tab1:
         st.plotly_chart(st.session_state.t1_fig, width="stretch")
 
 # ==========================================
-# TAB 2: Leaked Background
+# TAB 2: Leaked Background & Leak
 # ==========================================
 with tab2:
-    st.header("2. Leaked Background")
+    st.header("2. Leaked Background & Leak")
     if st.session_state.scan is None:
         st.info("Please load data in Tab 1 first.")
     else:
         scan_t2 = st.session_state.scan
-        st.caption("The detector leaks a copy of pulse B into AB (and so NL). The acquisition program measures it before "
-                   "each repetition, with pulse A parked at the end of the window, and saves AB with it subtracted. "
-                   "Here you can compare the data with and without that subtraction, and choose which one the "
-                   "following tabs use.")
+        st.caption("The data are loaded processed: without the leaked background (a copy of pulse B that the detector "
+                   "leaks into AB, measured before each repetition with pulse A parked) and, for exports of the "
+                   "post-processing tab, without the pulse-A leak it removed. Here you can see the data with either "
+                   "still present. The processed data are the default.")
 
         col_bgf, col_bgb = st.columns([4, 1])
         with col_bgf:
@@ -728,27 +741,36 @@ with tab2:
                         st.error(f"Could not load the scan with that background file: {e}")
                     st.rerun()
 
-        if not scan_t2.has_background:
-            st.warning(f"No background available: {scan_t2.background_note}. The data are used as saved.")
-        else:
+        st.markdown(f"**Leaked background:** {scan_t2.background_note}  \n**Pulse-A leak:** {scan_t2.leak_note}")
+        if scan_t2.has_background:
             h = scan_t2.bg_header
-            info = []
-            for key, lbl in [('Pulse A parked at (fs)', 'pulse A parked at (fs)'), ('Background cycles', 'cycles'),
-                             ('Background subtracted below pixel', 'subtracted below pixel'),
-                             ('Averages completed', 'averaged repetitions'), ('Repetition', 'repetition')]:
-                if key in h:
-                    info.append(f"{lbl}: **{h[key]}**")
-            st.markdown(" · ".join(info) if info else "")
-            if not scan_t2.bg_removed_in_file:
-                st.info("This file was saved without the background subtracted.")
+            info = [f"{lbl}: **{h[key]}**" for key, lbl in
+                    [('Pulse A parked at (fs)', 'pulse A parked at (fs)'), ('Background cycles', 'cycles'),
+                     ('Background subtracted below pixel', 'subtracted below pixel'),
+                     ('Averages completed', 'averaged repetitions'), ('Repetition', 'repetition')] if key in h]
+            if info:
+                st.caption(" · ".join(info))
 
-            choice_opts = ["Background removed", "Raw data (background in)"]
-            current = 0 if scan_t2.background_removed else 1
-            choice = st.radio("Data used in the following tabs:", options=choice_opts, index=current, horizontal=True,
-                              key=f"t2_bg_choice_{id(scan_t2)}_{scan_t2.background_removed}")
-            want_removed = (choice == choice_opts[0])
-            if want_removed != scan_t2.background_removed:
-                scan_t2.set_background(want_removed)
+        # Views: processed first (default), then what can be put back
+        views = [("Processed", False, False)]
+        if scan_t2.has_background:
+            views.append(("With the leaked background", True, False))
+        if scan_t2.has_leak:
+            views.append(("With the pulse-A leak", False, True))
+        if scan_t2.has_background and scan_t2.has_leak:
+            views.append(("With both", True, True))
+        labels = [v[0] for v in views]
+        current = next((i for i, v in enumerate(views)
+                        if (v[1], v[2]) == (scan_t2.view['background'], scan_t2.view['leak'])), 0)
+
+        if len(views) == 1:
+            st.info("Nothing to put back for this scan: no background or leak file was found. The data are shown processed.")
+        else:
+            choice = st.radio("Data shown here and used in the following tabs:", options=labels, index=current,
+                              horizontal=True, key=f"t2_view_{id(scan_t2)}_{current}")
+            _, want_bg, want_leak = views[labels.index(choice)]
+            if (want_bg, want_leak) != (scan_t2.view['background'], scan_t2.view['leak']):
+                scan_t2.set_view(background=want_bg, leak=want_leak)
                 scan_t2.no_bg = scan_t2.NL.copy()
                 for attr in ['windowed', 'filtered_df', 'filtered_tf_df', 'ft_1d_df']:
                     if hasattr(scan_t2, attr):
@@ -756,52 +778,62 @@ with tab2:
                 scan_t2.ft_data = None
                 for k in ['fft_A', 'fft_B', 'fft_AB', 'fft_NL']:
                     st.session_state[k] = None
-                st.session_state['bg_removed'] = want_removed
                 st.session_state.t1_fig = None
                 st.session_state.scan = scan_t2
                 st.rerun()
+            if not scan_t2.is_processed:
+                st.warning(f"The following tabs use the data with the {scan_t2.view_note()}. Choose *Processed* to go back.")
 
-            # Traces of the background block
+            # Maps: the data shown, and everything the processing removed
+            nl_shown = scan_t2.NL
+            nl_proc = scan_t2.channel_view('NL')
+            nl_all = scan_t2.channel_view('NL', background=True, leak=True)
+            removed = nl_all.copy()
+            removed[removed.columns[1:]] = nl_all[nl_all.columns[1:]].values - nl_proc[nl_proc.columns[1:]].values
+            colA, colB, colS = st.columns([4.5, 4.5, 1])
+            max_val_t2 = float(max(np.max(np.abs(nl_shown.drop(columns='time').values)),
+                                   np.max(np.abs(removed.drop(columns='time').values))))
+            with colS:
+                st.markdown("<br><br>", unsafe_allow_html=True)
+                t2_vmax = st.number_input("vmax (%)", value=max_val_t2, step=0.001, format="%.4f", key='t2_vmax')
+            with colA:
+                st.plotly_chart(plotly_2d_map_simple(nl_shown, f"NL ({scan_t2.view_note()})", vmin=-t2_vmax, vmax=t2_vmax),
+                                width="stretch", key="t2_nl_shown")
+            with colB:
+                parts = [n for ok, n in ((scan_t2.has_background, "background"), (scan_t2.has_leak, "leak")) if ok]
+                st.plotly_chart(plotly_2d_map_simple(removed, "Removed by the processing (" + " + ".join(parts) + ")",
+                                                     vmin=-t2_vmax, vmax=t2_vmax),
+                                width="stretch", key="t2_removed")
+
+            # One delay: every available version
+            taus_t2 = scan_t2.NL.columns[1:].astype(float)
+            sel_tau_t2 = st.select_slider("Compare one delay τ (ps)", options=list(taus_t2), value=taus_t2[0], key="t2_tau")
+            col_t2 = scan_t2.NL.columns[1:][list(taus_t2).index(sel_tau_t2)]
+            fig_cmp = go.Figure()
+            line_styles = [dict(color='black', width=2), dict(color='#1f77b4'), dict(color='#d62728'), dict(color='grey', dash='dot')]
+            for (lbl, bg, lk), style in zip(views, line_styles):
+                v = scan_t2.channel_view('NL', background=bg, leak=lk)
+                fig_cmp.add_trace(go.Scatter(x=v['time'], y=v[col_t2], name=lbl, line=style))
+            fig_cmp.update_layout(title=f"NL at τ = {sel_tau_t2} ps", xaxis_title="THz time t (ps)", yaxis_title="Field (%)",
+                                  height=350, template="plotly_white", hovermode="x unified", margin=dict(l=0, r=0, t=40, b=0))
+            st.plotly_chart(fig_cmp, width="stretch", key="t2_nl_compare")
+
+        # Traces of the background block
+        if scan_t2.has_background:
             bg_df = scan_t2.bg_df
             fig_bg = go.Figure()
             styles = {'subtracted': dict(color='black', width=2), 'NL': dict(color='grey', dash='dot'),
                       'A': dict(color='red'), 'B': dict(color='blue')}
-            names = {'subtracted': 'Subtracted background', 'NL': 'Measured NL (block)',
-                     'A': 'A (block)', 'B': 'B (block)'}
+            names = {'subtracted': 'Subtracted background', 'NL': 'Measured NL (block)', 'A': 'A (block)', 'B': 'B (block)'}
             show_ab = st.checkbox("Also show A and B of the background block", value=False, key="t2_show_ab")
             for col in bg_df.columns[1:]:
                 if col in ('A', 'B') and not show_ab:
                     continue
                 fig_bg.add_trace(go.Scatter(x=bg_df['time'], y=bg_df[col], name=names.get(col, col), line=styles.get(col)))
-            fig_bg.update_layout(title="Background block", xaxis_title="THz time t (ps)", yaxis_title="Field (fraction)",
-                                 height=380, template="plotly_white", hovermode="x unified", margin=dict(l=0, r=0, t=40, b=0))
+            fig_bg.update_layout(title="Background block (measured with pulse A parked)", xaxis_title="Lab probe time (ps)",
+                                 yaxis_title="Field (%)", height=380, template="plotly_white", hovermode="x unified",
+                                 margin=dict(l=0, r=0, t=40, b=0))
             st.plotly_chart(fig_bg, width="stretch", key="t2_bg_traces")
-
-            nl_removed = scan_t2.channel_with_background('NL', True)
-            nl_raw = scan_t2.channel_with_background('NL', False)
-            colA, colB, colS = st.columns([4.5, 4.5, 1])
-            max_val_t2 = float(max(np.max(np.abs(nl_removed.drop(columns='time').values)),
-                                   np.max(np.abs(nl_raw.drop(columns='time').values))))
-            with colS:
-                st.markdown("<br><br>", unsafe_allow_html=True)
-                t2_vmax = st.number_input("vmax", value=max_val_t2, step=0.0001, format="%.5f", key='t2_vmax')
-            with colA:
-                st.plotly_chart(plotly_2d_map_simple(nl_raw, "Raw NL (background in)", vmin=-t2_vmax, vmax=t2_vmax),
-                                width="stretch", key="t2_nl_raw")
-            with colB:
-                st.plotly_chart(plotly_2d_map_simple(nl_removed, "NL with the background removed", vmin=-t2_vmax, vmax=t2_vmax),
-                                width="stretch", key="t2_nl_removed")
-
-            # A single delay, before / after
-            taus_t2 = scan_t2.NL.columns[1:].astype(float)
-            sel_tau_t2 = st.select_slider("Compare one delay τ (ps)", options=list(taus_t2), value=taus_t2[0], key="t2_tau")
-            col_t2 = scan_t2.NL.columns[1:][list(taus_t2).index(sel_tau_t2)]
-            fig_cmp = go.Figure()
-            fig_cmp.add_trace(go.Scatter(x=nl_raw['time'], y=nl_raw[col_t2], name='Raw NL', line=dict(color='grey')))
-            fig_cmp.add_trace(go.Scatter(x=nl_removed['time'], y=nl_removed[col_t2], name='Background removed', line=dict(color='black')))
-            fig_cmp.update_layout(title=f"NL at τ = {sel_tau_t2} ps", xaxis_title="THz time t (ps)", yaxis_title="Field (fraction)",
-                                  height=350, template="plotly_white", hovermode="x unified", margin=dict(l=0, r=0, t=40, b=0))
-            st.plotly_chart(fig_cmp, width="stretch", key="t2_nl_compare")
 
 # ==========================================
 # TAB 3: Individual FFTs & TDS

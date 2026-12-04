@@ -19,7 +19,7 @@ if parent_dir not in sys.path:
 # --- IMPORT USER PACKAGE ---
 try:
     from mcgillthz.twodim_analysis import THzExp
-    from mcgillthz.thz2d_import import THzExpNew, is_thz2d_file
+    from mcgillthz.thz2d_import import THzExpNew, is_thz2d_file, PERCENT
     from mcgillthz.import_utils import back_sub
     from mcgillthz.fft_utils import get_asym_window
     from mcgillthz.trts_analysis import (get_trts_average_list, find_trts_scan_files, parse_trts_header,
@@ -305,14 +305,15 @@ def list_d2_files(folder):
 
 def load_npz_signal(folder, name, channel, max_t_bg):
     """A block saved by the new acquisition program (.npz): time axis, signal and its standard error per channel, already
-    intensity-calibrated by the program."""
+    intensity-calibrated by the program. Values are converted from fractions to %."""
     path = os.path.join(folder, name)
     with np.load(path, allow_pickle=False) as z:
         if f"S_{channel}" not in z:
             raise KeyError(f"{name} has no channel {channel} (it has: {', '.join(k[2:] for k in z.files if k.startswith('S_') and not k.endswith('_sem'))})")
         t = np.asarray(z[f"t_{channel}_ps"], float)
-        E = np.asarray(z[f"S_{channel}"], float)
-        sem = np.asarray(z[f"S_{channel}_sem"], float) if f"S_{channel}_sem" in z else None
+        # The program saves fractions of (I+ - I-)/(I+ + I-); the old data and this GUI use %
+        E = np.asarray(z[f"S_{channel}"], float) * PERCENT
+        sem = np.asarray(z[f"S_{channel}_sem"], float) * PERCENT if f"S_{channel}_sem" in z else None
         cal = str(z["intensity_calibration"]) if "intensity_calibration" in z else ""
         n_cycles = int(z["n_cycles"]) if "n_cycles" in z else None
         stage = [float(v) for v in z["stage_mm"]] if "stage_mm" in z else None
