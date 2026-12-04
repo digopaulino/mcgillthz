@@ -390,7 +390,7 @@ with tab1:
             
             # Default parameters
             defaults = {
-                'zero_reference': 'header', 'time_convention': 'steady',
+                'zero_reference': 'AB max', 'time_convention': 'steady',
                 'fft_window_type': 'hann', 'fft_min_time': -6.0, 'fft_max_time': 6.0, 'fft_pad_p2': 1,
                 'win_w_type': 'tukey', 'win_tukey_alpha': 0.5, 'win_min_time': -9.0, 'win_max_time': 10.0,
                 'win_flat_tau_start': -0.5, 'win_flat_tau_end': 1.5, 'win_min_tau': -1.5, 'win_max_tau': 2.5,

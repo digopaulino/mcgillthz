@@ -258,9 +258,9 @@ class THzExpNew(THzExp):
         Any file of the scan (``NAME_AB.csv``, ``NAME_A.csv`` ...) or its base path ``NAME``.
     background_file : str, optional
         The ``_bg.csv`` file to use; by default it is found with ``find_thz2d_background``.
-    zero : 'header' or 'AB max'
-        'header': t = 0 at the header's time-zero pixel, τ = 0 at the stage's Δτ = 0.
+    zero : 'AB max' (default) or 'header'
         'AB max': t and τ zeroed at the largest |AB| (as ``THzExp`` does for the old data).
+        'header': t = 0 at the header's time-zero pixel, τ = 0 at the stage's Δτ = 0.
     tau_sign : 'auto', 'file' or 'flipped'
         'file': τ is the delay of the file ('Stage start time' + n · step). 'flipped': τ = -delay.
         'auto': the sign for which pulse A arrives at t ≈ -τ, as in the old (LabVIEW) data, so the
@@ -276,7 +276,7 @@ class THzExpNew(THzExp):
         is shifted the same way for every delay; ``bg_df`` keeps it in lab time.
     """
 
-    def __init__(self, name, background_file=None, zero='header', tau_sign='auto', time_convention='steady',
+    def __init__(self, name, background_file=None, zero='AB max', tau_sign='auto', time_convention='steady',
                  time_window_pct=0.75, verbose=True):
         if time_convention not in TIME_CONVENTIONS:
             raise ValueError(f"time_convention must be one of {list(TIME_CONVENTIONS)}, not {time_convention!r}")
@@ -495,7 +495,7 @@ def load_thz2d_scan(name, config=None, **kwargs):
     """Processed ``THzExpNew`` with the loading options of an analysis config dict (keys ``zero_reference``,
     ``time_convention`` and ``tau_sign``); keyword arguments override them."""
     cfg = dict(config or {})
-    opts = dict(zero=cfg.get('zero_reference', 'header'), tau_sign=cfg.get('tau_sign', 'auto'),
+    opts = dict(zero=cfg.get('zero_reference', 'AB max'), tau_sign=cfg.get('tau_sign', 'auto'),
                 time_convention=cfg.get('time_convention', 'steady'), verbose=False)
     opts.update(kwargs)
     return THzExpNew(name, **opts)

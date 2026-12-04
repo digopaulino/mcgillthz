@@ -69,7 +69,7 @@ def get_formatted_config_dict(state):
     return config_data
 
 static_defaults = {
-    'zero_reference': 'header',
+    'zero_reference': 'AB max',
     'time_convention': 'steady',
     't1_min_t': -9.0,
     't1_max_t': 10.0,
@@ -607,13 +607,13 @@ with tab1:
     st.caption("Everything available is loaded: the data, the leaked background and the export's leak. The data start "
                "processed (both removed); see them with either still present on Tab 2. Values are in %.")
     c3, c4 = st.columns(2)
-    zero_opts = ['header', 'AB max']
+    zero_opts = ['AB max', 'header']
     st.session_state['zero_reference'] = c3.selectbox(
         "Time zeros (t = 0, τ = 0)", options=zero_opts,
         index=zero_opts.index(st.session_state['zero_reference']) if st.session_state['zero_reference'] in zero_opts else 0,
-        format_func=lambda o: "From the file header" if o == 'header' else "At the largest |AB| (old GUIs)",
-        help="From the file header: t = 0 at its time-zero pixel, τ = 0 at the stage's Δτ = 0. "
-             "At the largest |AB|: both are moved to the maximum of |AB|, as the old GUIs did.")
+        format_func=lambda o: "At the largest |AB|" if o == 'AB max' else "From the file header",
+        help="At the largest |AB| (default, as the old GUIs): t = 0 and τ = 0 at the maximum of |AB|. "
+             "From the file header: t = 0 at its time-zero pixel, τ = 0 at the stage's Δτ = 0.")
     conv_opts = ['steady', 'moving']
     st.session_state['time_convention'] = c4.selectbox(
         "Time Convention", options=conv_opts,
