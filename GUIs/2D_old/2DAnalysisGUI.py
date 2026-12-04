@@ -486,11 +486,13 @@ def plotly_time_freq_map(fft_df, title, cmap, log_scale=False, value_to_plot='Am
     fig.update_xaxes(range=[0, x_max])
     return fig
 
-def plotly_cross_sections_generic(x_axis, y_axis, z_comp, cs_lines, x_axis_type, y_axis_type, x_max_limit=None):
+def plotly_cross_sections_generic(x_axis, y_axis, z_comp, cs_lines, x_axis_type, y_axis_type, x_max_limit=None, x_range=None):
     """
     Generic cross-section plotter for any 2D complex data.
     x_axis: 1D array of x coordinates (e.g. freq_t)
     y_axis: 1D array of y coordinates (e.g. freq_tau or tau)
+    x_max_limit: largest x (e.g. probe frequency) the lines are sampled to
+    x_range: [min, max] of the 1D plot's horizontal axis
     """
     fig = go.Figure()
     if not cs_lines:
@@ -502,6 +504,8 @@ def plotly_cross_sections_generic(x_axis, y_axis, z_comp, cs_lines, x_axis_type,
 
     x_min, x_max_data = x_axis.min(), x_axis.max()
     if x_max_limit is not None: x_max_data = min(x_max_data, x_max_limit)
+    if "Probe" in x_axis_type and x_range is not None:
+        x_min = max(x_min, x_range[0])           # only the part that is shown
     y_min, y_max = y_axis.min(), y_axis.max()
 
     for line in cs_lines:
@@ -511,7 +515,7 @@ def plotly_cross_sections_generic(x_axis, y_axis, z_comp, cs_lines, x_axis_type,
             v_y_arr = np.linspace(y_min, y_max, 500)
             v_x_arr = np.full_like(v_y_arr, line['x_val'])
         else:
-            v_x_full = np.linspace(x_min, x_max_data, 500)
+            v_x_full = np.linspace(x_min, x_max_data, 2000)
             v_y_full = line['m'] * v_x_full + line['b']
             mask = (v_y_full >= y_min) & (v_y_full <= y_max)
             if not np.any(mask): continue
@@ -534,13 +538,22 @@ def plotly_cross_sections_generic(x_axis, y_axis, z_comp, cs_lines, x_axis_type,
         fig.add_trace(go.Scatter(x=plot_x, y=y_vals, name=line['name'], line=dict(color=line['color'], width=2)))
 
     fig.update_xaxes(showgrid=True, gridcolor='lightgray', gridwidth=1)
+    if x_range is not None:
+        fig.update_xaxes(range=list(x_range))
     fig.update_layout(title=f"1D Cross Sections ({y_axis_type})", xaxis_title=x_lbl, yaxis_title=f"{y_axis_type} (a.u.)", height=450, template="plotly_white", 
                       hovermode="x unified", margin=dict(l=0, r=0, t=40, b=0))
     return fig
 
-def plotly_cross_sections(scan, z_comp, cs_lines, x_axis_type, y_axis_type):
-    # Backward compatibility wrapper for Tab 6
-    return plotly_cross_sections_generic(scan.freq_t, scan.freq_tau, z_comp, cs_lines, x_axis_type, y_axis_type, x_max_limit=3.0)
+def plotly_cross_sections(scan, z_comp, cs_lines, x_axis_type, y_axis_type, max_probe_freq=3.0):
+    """Tab 6 (and its PDF page): the 1D plot runs over 0 ... max_probe_freq against the probe frequency, and over
+    -max ... max against the excitation frequency, with max the excitation range of the 2D maps (Tab 5)."""
+    if "Probe" in x_axis_type:
+        x_range = [0.0, max_probe_freq]
+    else:
+        max_exc = float(st.session_state.get('t5_y_max') or max_probe_freq)
+        x_range = [-max_exc, max_exc]
+    return plotly_cross_sections_generic(scan.freq_t, scan.freq_tau, z_comp, cs_lines, x_axis_type, y_axis_type,
+                                         x_max_limit=max_probe_freq, x_range=x_range)
 
 
 def get_interactions(chi_id, nuA, nuB, label_prefix, color):
