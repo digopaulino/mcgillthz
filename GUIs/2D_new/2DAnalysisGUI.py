@@ -43,7 +43,10 @@ CONVENTION_KEYS = ['t1_min_t', 't1_max_t', 'fft_min_time', 'fft_max_time', 'win_
                    'win_t_base_min', 'win_t_base_max', 'gauss_center_t', 'gauss_center_tau',
                    't7_fft_min_t', 't7_fft_max_t']
 
-ANALYSIS_KEYS = LOADING_KEYS + [
+# Still-background removal (Tab 2, as the B2 window of the old GUIs), in the lab frame
+STILL_KEYS = ['still_bg_apply', 'still_t_min', 'still_t_max', 'still_tau_min', 'still_tau_max']
+
+ANALYSIS_KEYS = LOADING_KEYS + STILL_KEYS + [
     'fft_window_type', 'fft_min_time', 'fft_max_time', 'fft_pad_p2',
     'win_w_type', 'win_tukey_alpha', 'win_min_time', 'win_max_time',
     'win_flat_tau_start', 'win_flat_tau_end', 'win_min_tau', 'win_max_tau',
@@ -98,7 +101,8 @@ static_defaults = {
     'fft2d_Nt': 1024,
     'fft2d_Ntau': 128,
     'gauss_center_t': 0.0, 'gauss_center_tau': 0.0, 'gauss_fwhm_t': 3.0, 'gauss_fwhm_tau': 3.0,
-    't7_fft_win': 'hann', 't7_fft_min_t': -6.0, 't7_fft_max_t': 6.0, 't7_fft_pad': 1
+    't7_fft_win': 'hann', 't7_fft_min_t': -6.0, 't7_fft_max_t': 6.0, 't7_fft_pad': 1,
+    'still_bg_apply': False, 'still_t_min': 8.0, 'still_t_max': 10.0, 'still_tau_min': 4.0, 'still_tau_max': 5.0,
 }
 
 for k, v in static_defaults.items():
@@ -123,6 +127,46 @@ if 't7_cs_vts' not in st.session_state: st.session_state.t7_cs_vts =[]
 if 't1_fig' not in st.session_state: st.session_state.t1_fig = None
 
 # --- HELPER FUNCTIONS ---
+def still_defaults(scan):
+    """The still-background window by default: the last 2 ps of the lab probe time and the last ps of tau."""
+    t_lo, t_hi = scan.lab_time_range
+    tau_lo, tau_hi = scan.lab_tau_range
+    return {'still_t_min': max(t_lo, t_hi - 2.0), 'still_t_max': t_hi,
+            'still_tau_min': max(tau_lo, tau_hi - 1.0), 'still_tau_max': tau_hi}
+
+
+def update_no_bg(scan):
+    """scan.no_bg (the NL the following tabs use): the NL of the current view, minus the still background when
+    its removal is on. Returns False if it is on but its window holds no data (then nothing is removed)."""
+    ss = st.session_state
+    scan.still_bg_df, scan.still_profile, scan.still_n_taus, scan.still_settings = None, None, 0, None
+    scan.no_bg = scan.NL.copy()
+    scan.metadata['still background'] = 'not removed'
+    if not ss.get('still_bg_apply'):
+        return True
+    win = tuple(float(ss[k]) for k in ['still_t_min', 'still_t_max', 'still_tau_min', 'still_tau_max'])
+    bg, n, profile = scan.still_background(*win)
+    if bg is None:
+        return False
+    cols = scan.no_bg.columns[1:]
+    scan.no_bg[cols] = scan.NL[cols].values - bg[cols].values
+    scan.still_bg_df, scan.still_profile, scan.still_n_taus, scan.still_settings = bg, profile, n, win
+    scan.metadata['still background'] = (f"removed: average over {n} delays of lab probe time {win[0]:g} to {win[1]:g} ps, "
+                                         f"tau (steady convention) {win[2]:g} to {win[3]:g} ps")
+    return True
+
+
+def reset_downstream(scan):
+    """Forget everything computed from scan.no_bg (windowing, FFTs, filters) and the Tab 1 grid."""
+    for attr in ['windowed', 'filtered_df', 'filtered_tf_df', 'ft_1d_df']:
+        if hasattr(scan, attr):
+            delattr(scan, attr)
+    scan.ft_data = None
+    for k in ['fft_A', 'fft_B', 'fft_AB', 'fft_NL']:
+        st.session_state[k] = None
+    st.session_state.t1_fig = None
+
+
 def select_file(title="Select a 2D Data File"):
     script = f"""
 import tkinter as tk
@@ -645,8 +689,10 @@ with tab1:
                 except Exception as e:
                     st.error(f"Could not load the scan: {e}")
                     st.stop()
-                scan.no_bg = scan.NL.copy()
                 st.session_state.scan = scan
+                st.session_state['still_bg_apply'] = False
+                for k, v in still_defaults(scan).items():         # a config below may replace them
+                    st.session_state[k] = v
 
                 # Defaults from the data (the time and delay ranges depend on the time convention)
                 taus = scan.NL.columns[1:].astype(float)
@@ -691,6 +737,13 @@ with tab1:
                     for k, v in dynamic.items():
                         st.session_state[k] = v
                     st.session_state['load_msg'] = "No config found. Dynamic defaults applied from dataset."
+
+                if not update_no_bg(scan):
+                    st.session_state['still_bg_apply'] = False
+                    update_no_bg(scan)
+                    st.session_state['load_msg'] = ((st.session_state.get('load_msg') or '') +
+                                                    " The saved still-background window holds no data of this scan: "
+                                                    "the still background was not removed.").strip()
 
                 # Clear previous plots and results on new load
                 st.session_state.t1_fig = None
@@ -747,7 +800,8 @@ with tab2:
                     st.session_state.bg_file_override = bg_path
                     try:
                         scan_new = load_thz2d_scan(st.session_state.base_name, config=st.session_state, background_file=bg_path)
-                        scan_new.no_bg = scan_new.NL.copy()
+                        update_no_bg(scan_new)
+                        reset_downstream(scan_new)
                         st.session_state.scan = scan_new
                         st.session_state.t1_fig = None
                     except Exception as e:
@@ -784,14 +838,8 @@ with tab2:
             _, want_bg, want_leak = views[labels.index(choice)]
             if (want_bg, want_leak) != (scan_t2.view['background'], scan_t2.view['leak']):
                 scan_t2.set_view(background=want_bg, leak=want_leak)
-                scan_t2.no_bg = scan_t2.NL.copy()
-                for attr in ['windowed', 'filtered_df', 'filtered_tf_df', 'ft_1d_df']:
-                    if hasattr(scan_t2, attr):
-                        delattr(scan_t2, attr)
-                scan_t2.ft_data = None
-                for k in ['fft_A', 'fft_B', 'fft_AB', 'fft_NL']:
-                    st.session_state[k] = None
-                st.session_state.t1_fig = None
+                update_no_bg(scan_t2)            # the still background is averaged again from the new view
+                reset_downstream(scan_t2)
                 st.session_state.scan = scan_t2
                 st.rerun()
             if not scan_t2.is_processed:
@@ -830,6 +878,93 @@ with tab2:
             fig_cmp.update_layout(title=f"NL at τ = {sel_tau_t2} ps", xaxis_title="THz time t (ps)", yaxis_title="Field (%)",
                                   height=350, template="plotly_white", hovermode="x unified", margin=dict(l=0, r=0, t=40, b=0))
             st.plotly_chart(fig_cmp, width="stretch", key="t2_nl_compare")
+
+        # Still background (B2 window of the old GUIs)
+        st.divider()
+        st.subheader("Still background")
+        moving_t2 = scan_t2.time_convention == 'moving'
+        st.caption("As the B2 window of the old GUIs: the NL is averaged over τ inside a rectangular window, and that "
+                   "average trace (zero outside the window's probe times) is removed from every delay. The window is "
+                   "in the lab frame, where this background is still: lab probe time and τ of the steady convention"
+                   + (". With the moving convention these are not the axes of the maps (t − τ and −τ): the window is "
+                      "drawn there as a slanted parallelogram." if moving_t2 else ", the axes of the maps.")
+                   + " Default: the last 2 ps of probe time and the last ps of τ.")
+        t_lab_lo, t_lab_hi = scan_t2.lab_time_range
+        tau_lab_lo, tau_lab_hi = scan_t2.lab_tau_range
+        t_lbl = "lab probe time" if moving_t2 else "t"
+        tau_lbl = "τ (steady convention)" if moving_t2 else "τ"
+        cw1, cw2, cw3, cw4, cw5 = st.columns([1, 1, 1, 1, 0.6])
+        st.session_state['still_t_min'] = cw1.number_input(f"Min {t_lbl} (ps)", value=float(st.session_state['still_t_min']), step=0.1, format="%.3f")
+        st.session_state['still_t_max'] = cw2.number_input(f"Max {t_lbl} (ps)", value=float(st.session_state['still_t_max']), step=0.1, format="%.3f")
+        st.session_state['still_tau_min'] = cw3.number_input(f"Min {tau_lbl} (ps)", value=float(st.session_state['still_tau_min']), step=0.1, format="%.3f")
+        st.session_state['still_tau_max'] = cw4.number_input(f"Max {tau_lbl} (ps)", value=float(st.session_state['still_tau_max']), step=0.1, format="%.3f")
+        with cw5:
+            st.markdown("<br>", unsafe_allow_html=True)
+            if st.button("↺ Defaults", width="stretch", key="still_defaults_btn"):
+                for k, v in still_defaults(scan_t2).items():
+                    st.session_state[k] = v
+                st.rerun()
+        st.caption(f"Data: lab probe time {t_lab_lo:.2f} to {t_lab_hi:.2f} ps, τ {tau_lab_lo:.2f} to {tau_lab_hi:.2f} ps"
+                   + (" (steady convention)" if moving_t2 else ""))
+
+        cb1, cb2 = st.columns(2)
+        if cb1.button("Remove the still background", type="primary", width="stretch", key="still_apply_btn"):
+            st.session_state['still_bg_apply'] = True
+            if update_no_bg(scan_t2):
+                reset_downstream(scan_t2)
+                st.session_state.scan = scan_t2
+                st.rerun()
+            else:
+                st.session_state['still_bg_apply'] = False
+                update_no_bg(scan_t2)
+                st.error("The window holds no data (no delay or no probe time inside it): nothing was removed.")
+        if cb2.button("Keep the still background", width="stretch", key="still_undo_btn",
+                      disabled=getattr(scan_t2, 'still_settings', None) is None):
+            st.session_state['still_bg_apply'] = False
+            update_no_bg(scan_t2)
+            reset_downstream(scan_t2)
+            st.session_state.scan = scan_t2
+            st.rerun()
+
+        win_now = tuple(float(st.session_state[k]) for k in ['still_t_min', 'still_t_max', 'still_tau_min', 'still_tau_max'])
+        applied = getattr(scan_t2, 'still_settings', None)
+        if applied is None:
+            st.info("The still background is not removed: the following tabs use the NL above.")
+        else:
+            st.success(f"Still background removed: average of {scan_t2.still_n_taus} delays. The following tabs use "
+                       "the NL without it.")
+            if any(abs(a - b) > 1e-9 for a, b in zip(applied, win_now)):
+                st.warning("The window above is not the one in use: press *Remove the still background* to apply it.")
+
+        # Window on the NL, and the NL the following tabs use
+        tw0, tw1 = sorted(win_now[:2])
+        uw0, uw1 = sorted(win_now[2:])
+        corners = [(tw0, uw0), (tw1, uw0), (tw1, uw1), (tw0, uw1), (tw0, uw0)]
+        if moving_t2:       # lab (t, τ) -> shown (t − τ_moving, τ_moving) with τ_moving = −τ
+            xs_w, ys_w = [t_ + u for t_, u in corners], [-u for _, u in corners]
+        else:
+            xs_w, ys_w = [t_ for t_, _ in corners], [u for _, u in corners]
+        colW1, colW2, colWS = st.columns([4.5, 4.5, 1])
+        max_val_still = float(np.max(np.abs(scan_t2.NL.drop(columns='time').values)))
+        with colWS:
+            st.markdown("<br><br>", unsafe_allow_html=True)
+            still_vmax = st.number_input("vmax (%)", value=max_val_still, step=0.001, format="%.4f", key='t2_still_vmax')
+        with colW1:
+            fig_w = plotly_2d_map_simple(scan_t2.NL, f"NL ({scan_t2.view_note()}) and the window", vmin=-still_vmax, vmax=still_vmax)
+            fig_w.add_trace(go.Scatter(x=xs_w, y=ys_w, mode='lines', line=dict(color='black', width=2, dash='dash'),
+                                       name='Window', hoverinfo='skip', showlegend=False))
+            st.plotly_chart(fig_w, width="stretch", key="t2_still_window")
+        with colW2:
+            ttl = "NL used next (still background removed)" if applied is not None else "NL used next (nothing removed)"
+            st.plotly_chart(plotly_2d_map_simple(scan_t2.no_bg, ttl, vmin=-still_vmax, vmax=still_vmax),
+                            width="stretch", key="t2_still_after")
+        if applied is not None and scan_t2.still_profile is not None:
+            prof = scan_t2.still_profile
+            fig_p = go.Figure(go.Scatter(x=prof['time'], y=prof['still background'], name='Still background',
+                                         line=dict(color='black', width=2)))
+            fig_p.update_layout(title="Still background removed from every delay (lab frame)", xaxis_title="Lab probe time (ps)",
+                                yaxis_title="Field (%)", height=300, template="plotly_white", margin=dict(l=0, r=0, t=40, b=0))
+            st.plotly_chart(fig_p, width="stretch", key="t2_still_profile")
 
         # Traces of the background block
         if scan_t2.has_background:

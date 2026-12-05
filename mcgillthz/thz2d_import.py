@@ -389,6 +389,9 @@ class THzExpNew(THzExp):
         self.zero = zero
         t_lab = t
         bg_2d = np.tile(self.bg_profile, (len(taus), 1)) if self.has_background else None    # (n_tau, n_time)
+        # The lab frame (lab probe time, steady-convention tau), kept for the still-background removal
+        self._lab = {'t': t_lab.copy(), 'taus': taus.copy(), 'A': A.copy(), 'B': B.copy(), 'AB': AB.copy(),
+                     'leak': None if leak is None else leak.copy()}
 
         # --- time convention: moving nonlinearity = flip τ and follow pulse A (t' = t - τ)
         self.time_convention = time_convention
@@ -466,6 +469,48 @@ class THzExpNew(THzExp):
             vals = vals + self._leak_tt
         df[cols] = vals
         return df
+
+    @property
+    def lab_time_range(self):
+        """(min, max) of the lab probe time t (as measured; the moving convention shows t - tau instead)."""
+        return float(self._lab['t'].min()), float(self._lab['t'].max())
+
+    @property
+    def lab_tau_range(self):
+        """(min, max) of tau in the steady convention (the moving convention shows -tau)."""
+        return float(self._lab['taus'].min()), float(self._lab['taus'].max())
+
+    def still_background(self, t_min, t_max, tau_min, tau_max, background=None, leak=None):
+        """A background that is still in the lab frame (does not move with tau in the lab probe time), as the
+        B2 window of the old GUIs: the NL of the current view (or of the given one), averaged over tau inside
+        the rectangle t_min <= t <= t_max (lab probe time), tau_min <= tau <= tau_max (steady convention).
+        That average trace, zero outside [t_min, t_max], is the background at every tau. Returns
+        (background, n, profile): the background as a DataFrame on the grid of ``self.NL`` (so in t - tau
+        for the moving convention), the number of delays averaged, and the trace against the lab probe
+        time (DataFrame: time, still background); (None, 0, None) if the rectangle holds no data."""
+        background = self.view['background'] if background is None else background
+        leak = self.view['leak'] if leak is None else leak
+        lab = self._lab
+        t, taus = lab['t'], lab['taus']
+        nl = lab['AB'] - lab['A'] - lab['B']                     # (n_tau, n_time), lab frame
+        if background and self.has_background:
+            nl = nl + self.bg_profile[np.newaxis, :]
+        if leak and self.has_leak and lab['leak'] is not None:
+            nl = nl + lab['leak']
+        lo_t, hi_t = sorted((float(t_min), float(t_max)))
+        lo_tau, hi_tau = sorted((float(tau_min), float(tau_max)))
+        in_tau = (taus >= lo_tau - 1e-9) & (taus <= hi_tau + 1e-9)
+        in_t = (t >= lo_t - 1e-9) & (t <= hi_t + 1e-9)
+        if not in_tau.any() or not in_t.any():
+            return None, 0, None
+        profile = np.where(in_t, nl[in_tau].mean(axis=0), 0.0)
+        still = np.tile(profile, (len(taus), 1))                  # (n_tau, n_time)
+        if self.time_convention == 'moving':
+            taus_m = -taus[::-1]
+            still = to_moving_frame(still[::-1], t, taus_m, self.NL['time'].values)
+        df = self.NL.copy()
+        df[df.columns[1:]] = still.T
+        return df, int(in_tau.sum()), pd.DataFrame({'time': t, 'still background': profile})
 
     def set_view(self, background=False, leak=False):
         """Switch AB and NL in place: processed (default), or with the leaked background and/or the leak
