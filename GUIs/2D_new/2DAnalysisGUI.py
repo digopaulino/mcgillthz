@@ -38,7 +38,8 @@ LOADING_KEYS = ['zero_reference', 'time_convention']
 LEGACY_KEYS = ['tau_sign', 'bg_removed', 'add_leak_back']        # in older configs; no longer used
 # Parameters in the t / tau coordinates (or their frequencies) of one time convention: a config saved with the
 # other convention does not set them
-CONVENTION_KEYS = ['t1_min_t', 't1_max_t', 'fft_min_time', 'fft_max_time', 'win_min_time', 'win_max_time',
+# (the Tab 1 plot range, Min / Max t, is the same in both: the lab probe-time range by default)
+CONVENTION_KEYS = ['fft_min_time', 'fft_max_time', 'win_min_time', 'win_max_time',
                    'win_flat_tau_start', 'win_flat_tau_end', 'win_min_tau', 'win_max_tau',
                    'win_t_base_min', 'win_t_base_max', 'gauss_center_t', 'gauss_center_tau',
                    't7_fft_min_t', 't7_fft_max_t']
@@ -699,8 +700,9 @@ with tab1:
                 ts = scan.NL['time'].values
                 max_tau, min_tau = float(taus.max()), float(taus.min())
                 max_t, min_t = float(ts.max()), float(ts.min())
+                lab_t_min, lab_t_max = scan.lab_time_range        # = (min_t, max_t) for the steady convention
                 dynamic = {
-                    't1_min_t': min_t, 't1_max_t': max_t, 'fft_min_time': min_t, 'fft_max_time': max_t,
+                    't1_min_t': lab_t_min, 't1_max_t': lab_t_max, 'fft_min_time': min_t, 'fft_max_time': max_t,
                     'win_min_time': min_t, 'win_max_time': max_t, 'win_min_tau': min_tau, 'win_max_tau': max_tau,
                     'win_flat_tau_end': max_tau - 1.0,
                     't1_vmax': float(np.max(np.abs(scan.NL.drop(columns='time').values))),
