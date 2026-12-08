@@ -28,8 +28,6 @@ def get_T_tds(ref_td, ref_fft, samp_td, samp_fft, freqs_for_fit=[2, 4], min_freq
     T_amp = samp_fft[1] / ref_fft[1]  # Amplitude transmission
 
     t0_ref, t0_samp = ref_td[0][np.argmax(ref_td[1])], samp_td[0][np.argmax(samp_td[1])]
-    delta_t = t0_samp - t0_ref
-    phase_offset = 2 * np.pi * delta_t * freq
 
     # # Calculate reduced unwrapped phase following Jepsen's method
     phi0_ref, phi0_samp = 2*np.pi*ref_fft[0]*t0_ref, 2*np.pi*samp_fft[0]*t0_samp
@@ -40,7 +38,9 @@ def get_T_tds(ref_td, ref_fft, samp_td, samp_fft, freqs_for_fit=[2, 4], min_freq
         warnings.simplefilter("ignore", OptimizeWarning)
         pars, _ = curve_fit(lambda x, a, b: a * x + b, freq[mask], dphi0_reduced[mask])    # Fit phase to a linear function to remove offset
     phase0 = dphi0_reduced - 2 * np.pi * round(pars[1] / (2 * np.pi))
-    phase = phase0 - phi0_ref + phi0_samp + phase_offset
+    # Add back the linear phases removed above: phi0_samp - phi0_ref = 2 pi f (t0_samp - t0_ref) already holds the whole
+    # delay between the pulse peaks (adding 2 pi f (t0_samp - t0_ref) once more would count it twice)
+    phase = phase0 - phi0_ref + phi0_samp
     
 
 
@@ -353,6 +353,210 @@ def get_R2(n_tils, freqs, T_function, T_function_pars, exp_freqs, exp_amps, exp_
     R2 = 1 - sum_sqr_res/sum_sqr
     return R2
 
+
+
+# =====================================================================================================================
+# THz-TDS IN TRANSMISSION: TRANSFER FUNCTIONS AND THEIR INVERSION
+# =====================================================================================================================
+# Transfer functions of J. Neu and C. A. Schmuttenmaer, J. Appl. Phys. 124, 231101 (2018), Sec. VI, written in the
+# conventions of this package: T = E_sample / E_reference = |T| exp(i phi) with phi growing with the delay of the sample,
+# propagation P_j = exp(+i k0 d_j n_j) and n = n + ik with k > 0 for absorption (the paper uses exp(-i k0 d n)).
+#
+# Layers: 0 = incident medium (air), 1 = substrate (n1, d1), 2 = sample (n2, d2), 3 = exit medium (n3, air).
+# The reference is the same system without the sample (the substrate alone, or air when there is no substrate), so the
+# sample replaces a layer d2 of the exit medium. General form (Eq. 23):
+#     T = t12 t23 P2 FP012 FP123 / (t13 P3 FP013),      P3 = exp(i k0 d2 n3),
+# with the Fresnel coefficients t_jk = 2 n_j / (n_j + n_k), r_jk = (n_j - n_k) / (n_j + n_k) (Eq. 18) and the
+# Fabry-Perot factor of layer k between j and l, for M internal round trips (Eq. 20):
+#     FP_jkl = sum_{m=0}^{M} (r_kl r_kj P_k^2)^m       (M = inf: 1 / (1 - r_kl r_kj P_k^2), Eq. 27).
+# Special cases: thick substrate (no substrate echoes, FP012 = FP013 = 1, Eq. 24), thick sample (FP123 = 1, Eq. 25; a
+# free-standing slab when n1 = n3 = 1, Eq. 26), thin sample (all echoes, Eq. 28). Separately: the thin conducting film
+# (Tinkham, Eq. 30, sig_tinkham) and the thick, weakly absorbing slab with real Fresnel coefficients (Eqs. 32-33).
+
+T_MODELS = {
+    'thick_analytic': "Thick sample, weak absorption (analytic, Eqs. 32–33)",
+    'thick': "Thick sample, no echoes (Eqs. 25–26)",
+    'echoes': "Sample with M internal echoes (Eqs. 20, 24)",
+    'thin': "Thin sample, all echoes (Eqs. 27–28)",
+    'general': "Sample on a substrate with echoes in both layers (general form, Eqs. 17–23)",
+    'tinkham': "Thin conducting film: Tinkham (Eq. 30)",
+}
+
+
+def k0_of(freq):
+    """Vacuum wave number (1/m) at the frequency freq (THz)."""
+    return 2 * np.pi * np.asarray(freq, float) * 1e12 / c
+
+
+def t_jk(nj, nk):
+    """Fresnel transmission coefficient from medium j to medium k (normal incidence)."""
+    return 2 * nj / (nj + nk)
+
+
+def r_jk(nj, nk):
+    """Fresnel reflection coefficient at the interface from medium j to medium k (normal incidence)."""
+    return (nj - nk) / (nj + nk)
+
+
+def fabry_perot(nj, nk, nl, k0, dk, M):
+    """Fabry-Perot factor of layer k (index nk, thickness dk) between media j and l, for M internal round trips
+    (Eq. 20; M = np.inf or None: all of them, Eq. 27). M = 0 gives 1."""
+    if M is not None and np.isfinite(M) and int(M) == 0:
+        return np.ones(np.broadcast(np.asarray(nk), np.asarray(k0)).shape, complex)
+    x = r_jk(nk, nl) * r_jk(nk, nj) * np.exp(2j * k0 * dk * nk)
+    if M is None or not np.isfinite(M):
+        return 1 / (1 - x)
+    return np.sum([x**m for m in range(int(M) + 1)], axis=0)
+
+
+def log_T_layers(n2, freq, d2, n1=1.0, d1=0.0, n3=1.0, M1=0, M2=0):
+    """
+    Natural log of the general transfer function (Eq. 23), ln T = ln|T| + i phi, with the bulk phase k0 d2 Re(n2 - n3)
+    added analytically, so that phi is continuous (no 2 pi wrapping) and can be compared with a measured, unwrapped phase.
+
+    Parameters:
+    n2 (complex or ndarray): Refractive index of the sample (n + ik).
+    freq (float or ndarray): Frequency (THz).
+    d2 (float): Thickness of the sample (m).
+    n1 (complex): Refractive index of the substrate on the incident side (1: free-standing sample).
+    d1 (float): Thickness of the substrate (m), only used for the substrate echoes (M1 > 0).
+    n3 (complex): Refractive index of the exit medium (1: air).
+    M1, M2 (int or np.inf): Number of internal round trips (echoes) in the substrate and in the sample within the time
+                            window (0: thick layer, echoes cut by the window; np.inf: all of them, thin layer).
+
+    Returns:
+    complex ndarray: ln T.
+    """
+    k0 = k0_of(freq)
+    n2 = np.asarray(n2, complex)
+    rest = t_jk(n1, n2) * t_jk(n2, n3) / t_jk(n1, n3) * fabry_perot(n1, n2, n3, k0, d2, M2)
+    if M1:
+        rest = rest * fabry_perot(1.0, n1, n2, k0, d1, M1) / fabry_perot(1.0, n1, n3, k0, d1, M1)
+    return np.log(rest) + 1j * k0 * d2 * (n2 - n3)
+
+
+def T_layers(n2, freq, d2, n1=1.0, d1=0.0, n3=1.0, M1=0, M2=0):
+    """Complex transfer function of Eq. 23 (see log_T_layers)."""
+    return np.exp(log_T_layers(n2, freq, d2, n1, d1, n3, M1, M2))
+
+
+def n_thick_analytic(freq, amp, phase, d, n1=1.0, n3=1.0):
+    """
+    Thick, weakly absorbing sample (Eqs. 32-33): the Fresnel coefficients are taken as real, so the phase gives the real
+    part directly and the amplitude the imaginary part:
+        n = n3 + phi / (k0 d),     k = -ln(|T| / |t12 t23 / t13|) / (k0 d),
+    with the Fresnel coefficients evaluated at the real n (n1: substrate or incident medium, n3: exit medium).
+    """
+    k0 = k0_of(freq)
+    n_re = np.real(n3) + phase / (k0 * d)
+    tt = np.abs(t_jk(n1, n_re) * t_jk(n_re, n3) / t_jk(n1, n3))
+    kap = -np.log(amp / tt) / (k0 * d)
+    return n_re + 1j * kap
+
+
+def invert_T_layers(freq, amp, phase, d2, n1=1.0, d1=0.0, n3=1.0, M1=0, M2=0, n_start=None, max_iter=60, tol=1e-10):
+    """
+    Numerical inversion of the general transfer function (Eq. 23) at each frequency: solves ln T_model(n2) = ln|T| + i phi
+    for the complex n2 by a damped complex Newton iteration (ln T_model is holomorphic in n2), started from the analytic
+    thick-sample estimate (or n_start).
+
+    Returns:
+    n2 (complex ndarray), and the residual |ln T_model - ln T_meas| at each frequency (small where it converged).
+    """
+    freq, amp, phase = (np.atleast_1d(np.asarray(v, float)) for v in (freq, amp, phase))
+    target = np.log(amp) + 1j * phase
+    n = n_thick_analytic(freq, amp, phase, d2, n1, n3) if n_start is None else np.array(n_start, complex) * np.ones(len(freq))
+    n = np.where(np.isfinite(n), n, np.real(n3) + 0.5 + 0j)
+    n = np.where(np.real(n) > 0.05, n, 0.05 + 1j * np.imag(n))
+    F = lambda nn: log_T_layers(nn, freq, d2, n1, d1, n3, M1, M2) - target
+    h = 1e-7
+    res = F(n)
+    for _ in range(max_iter):
+        dF = (F(n + h) - res) / h
+        step = res / dF
+        step = np.where(np.isfinite(step), step, 0)
+        big = np.abs(step) > 0.5                      # damping: at most 0.5 per iteration
+        with np.errstate(divide='ignore', invalid='ignore'):
+            step = np.where(big, 0.5 * step / np.abs(step), step)
+        n_new = n - step
+        n_new = np.where(np.real(n_new) > 0.01, n_new, 0.01 + 1j * np.imag(n_new))
+        res_new = F(n_new)
+        better = (np.abs(res_new) <= np.abs(res)) | ~np.isfinite(res)
+        n = np.where(better, n_new, n - 0.5 * step)    # backtrack where the residual grew
+        res = np.where(better, res_new, F(n))
+        if np.all(np.abs(res[np.isfinite(res)]) < tol):
+            break
+    return n, np.abs(res)
+
+
+def invert_transmission(model, freq, amp, phase, d2, n1=1.0, d1=0.0, n3=1.0, M1=0, M2=0, eps_inf_film=1.0):
+    """
+    Complex refractive index of the sample from the measured transmission, for one of the models of T_MODELS.
+
+    Parameters:
+    model (str): Key of T_MODELS.
+    freq, amp, phase (ndarray): Frequency (THz), |T| and the unwrapped phase of T.
+    d2 (float): Sample (or film) thickness (m).
+    n1, d1, n3, M1, M2: As in log_T_layers ('echoes' uses M2, 'general' uses M1 and M2).
+    eps_inf_film (float): For 'tinkham': background permittivity of the film, used to give n from the conductivity.
+
+    Returns:
+    dict: 'n' (complex ndarray), 'resid' (residual of the inversion, zero for the analytic models), and for 'tinkham'
+          also 'sig' (S/m) and 'sig_sheet' (S).
+    """
+    freq, amp, phase = (np.asarray(v, float) for v in (freq, amp, phase))
+    if model == 'thick_analytic':
+        return {'n': n_thick_analytic(freq, amp, phase, d2, n1, n3), 'resid': np.zeros(len(freq))}
+    if model == 'tinkham':
+        sig = sig_tinkham(np.array([freq, amp, phase]), d2, n1)
+        return {'n': n_from_sig(sig, freq, eps_inf=eps_inf_film), 'sig': sig, 'sig_sheet': sig * d2,
+                'resid': np.zeros(len(freq))}
+    M1u, M2u = model_echoes(model, M1, M2)
+    n, resid = invert_T_layers(freq, amp, phase, d2, n1, d1, n3, M1u, M2u)
+    return {'n': n, 'resid': resid}
+
+
+def model_echoes(model, M1=0, M2=0):
+    """Numbers of substrate and sample round trips (M1, M2) used by each numerical model of T_MODELS."""
+    return {'thick': (0, 0), 'echoes': (0, M2), 'thin': (0, np.inf), 'general': (M1, M2)}[model]
+
+
+def log_T_model(model, n2, freq, d2, n1=1.0, d1=0.0, n3=1.0, M1=0, M2=0, eps_inf_film=1.0):
+    """
+    ln T predicted by one of the models of T_MODELS for the sample index n2 (the forward model that invert_transmission
+    inverts), with a continuous phase. For 'thick_analytic' the Fresnel coefficients are evaluated at Re(n2); for 'tinkham'
+    the film conductivity is sigma = -i eps0 w (n2^2 - eps_inf_film) and T = (1 + n1) / (1 + n1 + Z0 sigma d2).
+    """
+    k0 = k0_of(freq)
+    n2 = np.asarray(n2, complex)
+    if model == 'thick_analytic':
+        n_re = np.real(n2)
+        tt = np.abs(t_jk(n1, n_re) * t_jk(n_re, n3) / t_jk(n1, n3))
+        return np.log(tt) - k0 * d2 * np.imag(n2) + 1j * k0 * d2 * (n_re - np.real(n3))
+    if model == 'tinkham':
+        sig = sig_from_eps(n2**2, freq, eps_inf=eps_inf_film)
+        return np.log((1 + n1) / (1 + n1 + Z0 * sig * d2))
+    M1u, M2u = model_echoes(model, M1, M2)
+    return log_T_layers(n2, freq, d2, n1, d1, n3, M1u, M2u)
+
+
+def invert_transmission_with_errors(model, freq, amp, phase, d2, amp_err=None, phase_err=None, rel_h=1e-5, **kw):
+    """
+    invert_transmission, plus the derivatives of n with respect to |T| and to the phase (by inverting slightly perturbed
+    data), 'dn_damp' and 'dn_dphase', and, if amp_err and phase_err are given, the error 'n_err' = err(n) + i err(k)
+    from independent amplitude and phase errors.
+    """
+    out = invert_transmission(model, freq, amp, phase, d2, **kw)
+    hA = rel_h * np.maximum(np.abs(amp), 1e-12)
+    hP = rel_h
+    nA = invert_transmission(model, freq, amp + hA, phase, d2, **kw)['n']
+    nP = invert_transmission(model, freq, amp, phase + hP, d2, **kw)['n']
+    out['dn_damp'], out['dn_dphase'] = (nA - out['n']) / hA, (nP - out['n']) / hP
+    if amp_err is not None and phase_err is not None:
+        dA, dP = out['dn_damp'], out['dn_dphase']
+        out['n_err'] = (np.sqrt((dA.real * amp_err)**2 + (dP.real * phase_err)**2) +
+                        1j * np.sqrt((dA.imag * amp_err)**2 + (dP.imag * phase_err)**2))
+    return out
 
 
 # =====================================================================================================================

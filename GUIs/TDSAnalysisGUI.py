@@ -28,8 +28,9 @@ try:
                                         kk_fit_time_shift, kk_scan_time_shift, kk_lnr_from_phase, kk_phase_from_amp,
                                         _shift_basis, MODEL_TERMS, model_param_names, eps_model, R_model, amp_factor, n_from_R,
                                         fit_reflection_amplitude, fit_reflection_complex,
-                                        fit_time_shift_spectrum)
-    from mcgillthz.misc import n_from_eps, sig_from_eps, abs_coef_from_n, n_thick_transp, c as C_LIGHT
+                                        fit_time_shift_spectrum, T_MODELS, invert_transmission_with_errors,
+                                        log_T_model, n_thick_analytic)
+    from mcgillthz.misc import n_from_eps, sig_from_eps, abs_coef_from_n, c as C_LIGHT
 except ImportError as e:
     st.error(f"Import Error: {e}\nEnsure your folder structure matches: parent/mcgillthz/ and parent/GUIs/")
     st.stop()
@@ -51,6 +52,8 @@ FMT_CSV = "2D-THz camera (CSV, npz)"
 NEW_PROGRAM = "new acquisition program"
 OLD_PROGRAM = "old LabVIEW program"
 FMT_D2 = "d2* (TRTS raw data)"
+FMT_TXT = "Two-column text (t, E)"
+TXT_EXTS = ('.dat', '.txt', '.tsv', '.csv')
 SRC_SCANS = "Average the individual scans"
 SRC_AVG = "Average file only"
 MAX_FILE_SEARCH = 100
@@ -93,9 +96,11 @@ REFL_DEFAULTS = {
     'fit_amp': False, 'fit_drude': True, 'fit_ds': False, 'fit_n_lor': 0, 'fit_fmin': 0.3, 'fit_fmax': 2.5, 'fit_weight': False,
     'fit_dt_range': 1.0, 'fit_dt_mode': DT_FREE, 'fit_dt_fixed': 0.0, 'fit_init_from': 'Step 2', 'man_dt': 0.0,
 }
-TRANS_DEFAULTS = {'t_fmin': 0.3, 't_fmax': 2.5, 't_d_um': 500.0}
+TRANS_DEFAULTS = {'t_fmin': 0.3, 't_fmax': 2.5, 't_d_um': 500.0, 't_n2pi': 0, 't_model': 'thick', 't_sub': False,
+                  't_n1_re': 3.418, 't_n1_k': 0.0, 't_d1_um': 500.0, 't_M1': 1, 't_M2': 1, 't_epsinf_film': 1.0,
+                  't_compare': []}
 RES_DEFAULTS = {'res_xunit': 'THz', 'res_sig_unit': 'S/cm', 'res_epsinf': 1.0, 'res_err': True, 'res_model': True}
-PLOT_DEFAULTS = {'p_fmax': 5.0, 'p_log': True, 'p_err': True}
+PLOT_DEFAULTS = {'p_fmax': 5.0, 'p_log': True, 'p_err': True, 'p_ph_base': False}
 DEFAULTS = {**IMPORT_DEFAULTS, **FFT_DEFAULTS, **REFL_DEFAULTS, **TRANS_DEFAULTS, **RES_DEFAULTS, **PLOT_DEFAULTS}
 CONFIG_KEYS = list(DEFAULTS.keys()) + ['fit_table']
 
@@ -291,6 +296,81 @@ def camera_data_program(folder, name):
     return OLD_PROGRAM
 
 
+def read_two_column(path):
+    """Time and field from the first two numeric columns of a text file (tab, space, comma or semicolon separated).
+    Lines whose first two entries are not numbers (headers, comments) are skipped."""
+    rows = []
+    with open(path, encoding='utf-8', errors='ignore') as fh:
+        for line in fh:
+            parts = [p for p in re.split(r'[\s,;]+', line.strip()) if p]
+            if len(parts) < 2:
+                continue
+            try:
+                rows.append((float(parts[0]), float(parts[1])))
+            except ValueError:
+                continue
+    if len(rows) < 8:
+        raise ValueError(f"{os.path.basename(path)}: fewer than 8 lines with two numeric columns.")
+    arr = np.array(rows)
+    return arr[:, 0], arr[:, 1]
+
+
+def is_two_column_file(path, n_lines=40):
+    """True if the start of the file has at least 5 lines whose first two entries are numbers. Files starting with '#'
+    (the 2D-THz camera csv files, and the files saved by this GUI) are not data of this kind."""
+    n_num = 0
+    try:
+        with open(path, encoding='utf-8', errors='ignore') as fh:
+            for i, line in enumerate(fh):
+                if i == 0 and line.lstrip().startswith('#'):
+                    return False
+                if i >= n_lines:
+                    break
+                parts = [p for p in re.split(r'[\s,;]+', line.strip()) if p]
+                try:
+                    float(parts[0]), float(parts[1])
+                    n_num += 1
+                except (ValueError, IndexError):
+                    pass
+    except OSError:
+        return False
+    return n_num >= 5
+
+
+def list_txt_files(folder):
+    """Two-column text files (time in ps, field) in the folder."""
+    try:
+        files = sorted(os.listdir(folder))
+    except OSError:
+        return []
+    return [f for f in files if os.path.splitext(f)[1].lower() in TXT_EXTS and is_two_column_file(os.path.join(folder, f))]
+
+
+def guess_ref_samp(names):
+    """Reference: the first name containing 'ref'. Sample: the same name without 'ref' if it exists, else the first other one."""
+    i_ref = next((i for i, n in enumerate(names) if 'ref' in n.lower()), 0)
+    stem = re.sub(r'[-_ ]?ref(erence)?', '', names[i_ref], flags=re.IGNORECASE)
+    i_samp = next((i for i, n in enumerate(names) if i != i_ref and n.lower() == stem.lower()),
+                  next((i for i in range(len(names)) if i != i_ref), i_ref))
+    return names[i_ref], names[i_samp]
+
+
+def load_txt_signal(folder, name, max_t_bg):
+    """A two-column text file: time (ps) and field (any unit). Time in seconds is converted to ps."""
+    t, E = read_two_column(os.path.join(folder, name))
+    warn = []
+    order = np.argsort(t)
+    t, E = t[order], E[order]
+    if np.ptp(t) < 1e-6:
+        t = t * 1e12
+        warn.append(f"`{name}`: the time column looks like seconds; converted to ps.")
+    if max_t_bg > t.min():
+        E = back_sub(np.array([t, E]), max_t_bg)[1]
+    info = {'File': name, 'Format': 'two-column text: time (ps), field', 'Points': len(t),
+            'Time range (ps)': f"{t[0]:g} – {t[-1]:g}", 'Time step (fs)': f"{np.median(np.diff(t)) * 1e3:.4g}"}
+    return {'t': t, 'scans': E[None, :], 'info': info, 'warnings': warn, 'label': name}
+
+
 def list_d2_files(folder):
     """Average files ('PREFIX HHMM Average.d2*') in the folder, for every d2* extension found."""
     try:
@@ -337,11 +417,13 @@ def load_csv_signal(folder, base, channel, calib, max_t_bg):
     if camera_data_program(folder, base) == NEW_PROGRAM:
         exp = THzExpNew(os.path.join(folder, base), zero='header', tau_sign='file', verbose=False)
         df = getattr(exp, channel)
-        first = round(float(exp.delay_ps[0]), 3) + 0.0             # the first measured delay
-        col = next(c for c in df.columns[1:] if abs(float(c) - first) < 1e-9)
+        # τ = 0: the stage's Δτ = 0 (zero='header'), or the nearest measured delay
+        col = df.columns[1 + int(exp.tau0_index)]
         n_cols = len(df.columns) - 1
         if n_cols > 1:
-            warn.append(f"`{base}` is a 2D scan with {n_cols} delays; the first measured one (τ = {first:g} ps) is used.")
+            tau = float(col)
+            warn.append(f"`{base}` is a 2D scan with {n_cols} delays; the τ = 0 trace is used"
+                        + ("." if abs(tau) < 1e-9 else f" (τ = 0 was not measured: nearest delay, τ = {tau:g} ps)."))
         if calib not in (None, '', '(none)'):
             warn.append(f"`{base}` comes from the new acquisition program, which already applied the intensity calibration: "
                         f"the calibration file `{calib}` was not used for it.")
@@ -352,9 +434,12 @@ def load_csv_signal(folder, base, channel, calib, max_t_bg):
         calib_path = None if calib in (None, '', '(none)') else os.path.join(folder, calib)
         exp = THzExp(os.path.join(folder, base), calibration_file=calib_path, shift_times=False, verbose=False)
         df = getattr(exp, channel)
-        col = df.columns[1]
+        # τ = 0 of the old data: the delay column with the largest |AB| (THzExp's tau0_index)
+        i0 = int(exp.tau0_index)
+        col = df.columns[1 + i0]
         if len(df.columns) > 2:
-            warn.append(f"`{base}` has {len(df.columns) - 1} delay columns; the first one is used.")
+            warn.append(f"`{base}` has {len(df.columns) - 1} delay columns; the τ = 0 one is used (column {i0 + 1}, "
+                        "where |AB| is largest).")
         if calib_path is None:
             warn.append(f"`{base}` comes from the old LabVIEW program and no calibration file was chosen: "
                         "its time axis is pixel × time_cal and the pixel response is not corrected.")
@@ -662,8 +747,9 @@ def shade_term_starts(df, keys, columns=None):
     return df.style.apply(row_style, axis=1)
 
 
-def response_from(f, R=None, n=None, aerr=None, perr=None, theta=0.0, pol='s', eps_inf=1.0):
-    """n, ε, σ (S/m), α (cm⁻¹) and loss function, with errors propagated from |R| and the phase (if R is given)."""
+def response_from(f, R=None, n=None, aerr=None, perr=None, theta=0.0, pol='s', eps_inf=1.0, dn=None):
+    """n, ε, σ (S/m), α (cm⁻¹) and loss function, with errors propagated from the amplitude and phase errors: through R
+    (reflection), or through dn = (∂ñ/∂|T|, ∂ñ/∂φ) when ñ was obtained by inverting the transmission."""
     def calc(A, P):
         nn = n_from_R(A * np.exp(1j * P), theta, pol)
         return nn
@@ -675,16 +761,21 @@ def response_from(f, R=None, n=None, aerr=None, perr=None, theta=0.0, pol='s', e
         sig = sig_from_eps(eps, f, eps_inf=eps_inf)
         out = {'n': n, 'eps': eps, 'sig': sig, 'alpha': abs_coef_from_n(n, f), 'loss': -np.imag(1 / eps)}
     errs = {k: None for k in out}
-    if R is not None and aerr is not None and perr is not None and (np.any(aerr > 0) or np.any(perr > 0)):
-        A, P = np.abs(R), np.unwrap(np.angle(R))
-        hA, hP = 1e-6 * np.maximum(A, 1e-6), 1e-6
+    if (R is not None or dn is not None) and aerr is not None and perr is not None and (np.any(aerr > 0) or np.any(perr > 0)):
+        if R is not None:
+            A, P = np.abs(R), np.unwrap(np.angle(R))
+            hA, hP = 1e-6 * np.maximum(A, 1e-6), 1e-6
+            n0, nA, nP = calc(A, P), calc(A + hA, P), calc(A, P + hP)
+        else:
+            hA = hP = 1e-6
+            n0, nA, nP = n, n + dn[0] * hA, n + dn[1] * hP
 
         def all_q(nn):
             e = nn**2
             return {'n': nn, 'eps': e, 'sig': sig_from_eps(e, f, eps_inf=eps_inf), 'alpha': abs_coef_from_n(nn, f) + 0j,
                     'loss': -np.imag(1 / e) + 0j}
         with np.errstate(divide='ignore', invalid='ignore'):
-            q0, qA, qP = all_q(calc(A, P)), all_q(calc(A + hA, P)), all_q(calc(A, P + hP))
+            q0, qA, qP = all_q(n0), all_q(nA), all_q(nP)
         for k in out:
             dA, dP = (qA[k] - q0[k]) / hA, (qP[k] - q0[k]) / hP
             errs[k] = np.sqrt((dA.real * aerr)**2 + (dP.real * perr)**2) + 1j * np.sqrt((dA.imag * aerr)**2 + (dP.imag * perr)**2)
@@ -703,7 +794,8 @@ if c1.button("📁", help="Browse for the data folder", width="stretch"):
         st.rerun()
 W(c2.text_input, "Data folder", key='imp_folder', label_visibility="collapsed", placeholder="Path to the data folder")
 folder = ss.imp_folder.strip()
-W(st.sidebar.radio, "File format", [FMT_CSV, FMT_D2], key='imp_format', horizontal=True)
+W(st.sidebar.radio, "File format", [FMT_CSV, FMT_D2, FMT_TXT], key='imp_format', horizontal=True,
+  help="Two-column text: any .dat / .txt / .tsv / .csv file whose first two columns are the time (ps) and the field.")
 W(st.sidebar.radio, "Geometry", ['Reflection', 'Transmission'], key='imp_geometry', horizontal=True,
   help="All tabs except the FFT tab depend on the geometry.")
 
@@ -742,6 +834,19 @@ if folder and os.path.isdir(folder):
                               help="Data of the new acquisition program are calibrated when they are measured.")
             W(c2.selectbox, "Channel", ['AB', 'A', 'B', 'NL'], key='imp_csv_channel',
               help="AB: both pulses (largest signal). A or B: a single pulse. NL = AB − A − B.")
+    elif ss.imp_format == FMT_TXT:
+        names = list_txt_files(folder)
+        if not names:
+            st.sidebar.warning("No two-column text files (.dat, .txt, .tsv, .csv: time in ps, field) in this folder.")
+        else:
+            g_ref, g_samp = guess_ref_samp(names)
+            if ss.get('imp_ref_txt') not in names:
+                put('imp_ref_txt', g_ref)
+            if ss.get('imp_samp_txt') not in names:
+                put('imp_samp_txt', g_samp)
+            ref_choice = W(st.sidebar.selectbox, "Reference", names, key='imp_ref_txt')
+            samp_choice = W(st.sidebar.selectbox, "Sample", names, key='imp_samp_txt')
+            st.sidebar.caption("First column: time (ps); second column: field. Other columns and header lines are ignored.")
     else:
         d2_entries = list_d2_files(folder)
         names = [e['file'] for e in d2_entries]
@@ -772,6 +877,9 @@ if st.sidebar.button("📥 Load data", type="primary", width="stretch", disabled
             calib = ss.imp_calib if needs_calib else None
             ref = load_csv_signal(folder, ref_choice, ss.imp_csv_channel, calib, float(ss.imp_max_t_bg))
             samp = load_csv_signal(folder, samp_choice, ss.imp_csv_channel, calib, float(ss.imp_max_t_bg))
+        elif ss.imp_format == FMT_TXT:
+            ref = load_txt_signal(folder, ref_choice, float(ss.imp_max_t_bg))
+            samp = load_txt_signal(folder, samp_choice, float(ss.imp_max_t_bg))
         else:
             by_name = {e['file']: e for e in d2_entries}
             args = (d2_entries, ss.imp_d2_source, ss.imp_d2_signal, ss.imp_ref_sign, float(ss.imp_max_t_bg))
@@ -956,8 +1064,34 @@ def phase_plot_base(title):
     fig = make_subplots(rows=1, cols=2, subplot_titles=["|R(ω)|", "Phase φ(ω)"])
     fig.update_xaxes(title_text="Frequency (THz)")
     fig.update_yaxes(title_text="|R|", row=1, col=1)
-    fig.update_yaxes(title_text="Phase (rad)", row=1, col=2)
+    fig.update_yaxes(title_text=phase_label(), row=1, col=2)
     return fig
+
+
+def peak_delay():
+    """Time offset (ps) between the peaks (maxima) of the sample and reference pulses, as in basic_plots.plot_transmission:
+    Δt_peak = t[argmax(E_sample)] − t[argmax(E_ref)]."""
+    d = ss.tds
+    return float(d['t'][np.argmax(d['samp']['E'])] - d['t'][np.argmax(d['ref']['E'])])
+
+
+def phase_baseline(f):
+    """Baseline 2πfΔt_peak subtracted from the plotted phases in Tab 2 when the option is on (zero otherwise)."""
+    f = np.asarray(f, float)
+    return 2 * np.pi * f * peak_delay() if ss.p_ph_base else np.zeros_like(f)
+
+
+def phase_label():
+    return "φ − 2πfΔt_peak (rad)" if ss.p_ph_base else "Phase (rad)"
+
+
+def phase_baseline_control():
+    """Tab 2 option: plot the phases without the linear baseline from the delay between the pulse peaks."""
+    c1, c2 = st.columns([3, 2])
+    W(c1.checkbox, "Plot the phase without the baseline (φ − 2πfΔt_peak)", key='p_ph_base',
+      help="Subtracts 2πfΔt_peak from every phase plotted in this tab, where Δt_peak is the time offset between the "
+           "peaks of the sample and reference pulses. Display only: the analysis always uses the full phase.")
+    c2.caption(f"Δt_peak = t_peak(sample) − t_peak(reference) = {peak_delay() * 1e3:+.1f} fs")
 
 
 def fit_signature():
@@ -1103,6 +1237,7 @@ def run_tab2_reflection():
     if err:
         st.error(f"FFT failed (Tab 1): {err}")
         return None
+    phase_baseline_control()
 
     # --- Reference and geometry ---
     st.subheader("A. Reference and geometry")
@@ -1167,12 +1302,13 @@ def run_tab2_reflection():
     fig = phase_plot_base("")
     add_trace_err(fig, f[band], amp[band] / A, aerr[band] / A, "|R| measured" + (" / A" if A != 1.0 else ""),
                   COLORS['data'], 1, 1, show_err)
-    add_trace_err(fig, f[band], ph[band], perr[band], "φ raw", COLORS['data'], 1, 2, show_err, dash='dot')
-    add_trace_err(fig, f[band], ph_corr[band], perr[band], "φ corrected", COLORS['corr'], 1, 2, show_err)
+    B = phase_baseline(f)
+    add_trace_err(fig, f[band], (ph - B)[band], perr[band], "φ raw", COLORS['data'], 1, 2, show_err, dash='dot')
+    add_trace_err(fig, f[band], (ph_corr - B)[band], perr[band], "φ corrected", COLORS['corr'], 1, 2, show_err)
     if result['model'] is not None:
         Rmod = R_model(f[band], result['model']['terms'], result['model']['params'], ss.r_theta, ss.r_pol, include_A=False)
         fig.add_trace(go.Scatter(x=f[band], y=np.abs(Rmod), mode='lines', name='Model', line=dict(color=COLORS['model'], dash='dash')), row=1, col=1)
-        fig.add_trace(go.Scatter(x=f[band], y=np.unwrap(np.angle(Rmod)), mode='lines', name='Model', showlegend=False,
+        fig.add_trace(go.Scatter(x=f[band], y=np.unwrap(np.angle(Rmod)) - B[band], mode='lines', name='Model', showlegend=False,
                                  line=dict(color=COLORS['model'], dash='dash')), row=1, col=2)
     st.plotly_chart(base_layout(fig, height=400, title="R relative to an ideal mirror", uirev='t2_final'), width="stretch")
     result['R'] = amp[band] / A * np.exp(1j * ph_corr[band])
@@ -1256,9 +1392,10 @@ def kk_section(Rm, show_err):
     add_trace_err(fig, f[sel], amp[sel], Rm['aerr'][sel], "|R| measured", COLORS['data'], 1, 1, show_err)
     fig.add_trace(go.Scatter(x=fe, y=K['amp_calc_raw'], mode='lines', name='|R| from KK, raw phase', line=dict(color=COLORS['win'], dash='dot')), row=1, col=1)
     fig.add_trace(go.Scatter(x=fe, y=amp_calc, mode='lines', name='|R| from KK, corrected phase', line=dict(color=COLORS['corr'], dash='dash')), row=1, col=1)
-    add_trace_err(fig, f[sel], ph[sel], Rm['perr'][sel], "φ raw", COLORS['data'], 1, 2, show_err, dash='dot', showlegend=False)
-    fig.add_trace(go.Scatter(x=f[sel], y=(ph - 2 * np.pi * f * dt)[sel], mode='lines', name='φ corrected', line=dict(color=COLORS['corr'])), row=1, col=2)
-    fig.add_trace(go.Scatter(x=fe, y=K['phi_direct'], mode='lines', name='φ from direct KK of |R| (diagnostic)',
+    B = phase_baseline(f)
+    add_trace_err(fig, f[sel], (ph - B)[sel], Rm['perr'][sel], "φ raw", COLORS['data'], 1, 2, show_err, dash='dot', showlegend=False)
+    fig.add_trace(go.Scatter(x=f[sel], y=(ph - 2 * np.pi * f * dt - B)[sel], mode='lines', name='φ corrected', line=dict(color=COLORS['corr'])), row=1, col=2)
+    fig.add_trace(go.Scatter(x=fe, y=K['phi_direct'] - phase_baseline(fe), mode='lines', name='φ from direct KK of |R| (diagnostic)',
                              line=dict(color=COLORS['kk'], dash='dash')), row=1, col=2)
     fig.add_vline(x=ss.kk_fref, line=dict(color='gray', width=1, dash='dot'), row=1, col=1)
     st.plotly_chart(base_layout(fig, height=400, title="KK consistency: amplitude from the phase, and phase from the amplitude",
@@ -1454,17 +1591,18 @@ def fit_section(Rm, F, show_err):
     with col_b:
         if s1 is not None:
             fig = go.Figure()
-            add_trace_err(fig, f[fm], ph[fm], perr[fm], "φ raw", COLORS['data'], **DATA)
+            B = phase_baseline(f[fm])
+            add_trace_err(fig, f[fm], ph[fm] - B, perr[fm], "φ raw", COLORS['data'], **DATA)
             if s2 is not None:
-                add_trace_err(fig, f[fm], ph[fm] - 2 * np.pi * f[fm] * s2['dt'], perr[fm],
+                add_trace_err(fig, f[fm], ph[fm] - 2 * np.pi * f[fm] * s2['dt'] - B, perr[fm],
                               f"φ − 2πfΔt, final fit (Δt = {s2['dt'] * 1e3:+.2f} fs)", COLORS['corr'], **DATA)
-            fig.add_trace(go.Scatter(x=f[fm], y=np.unwrap(np.angle(R_model(f[fm], terms, s1['params'], ss.r_theta, ss.r_pol))),
+            fig.add_trace(go.Scatter(x=f[fm], y=np.unwrap(np.angle(R_model(f[fm], terms, s1['params'], ss.r_theta, ss.r_pol))) - B,
                                      mode='lines', name='Step 1 fit', line=fit_line(COLORS['model'])))
             if s2 is not None:
-                fig.add_trace(go.Scatter(x=f[fm], y=np.unwrap(np.angle(R_model(f[fm], terms, s2['params'], ss.r_theta, ss.r_pol))),
+                fig.add_trace(go.Scatter(x=f[fm], y=np.unwrap(np.angle(R_model(f[fm], terms, s2['params'], ss.r_theta, ss.r_pol))) - B,
                                          mode='lines', name='Final fit', line=fit_line(COLORS['ref'])))
             fig.update_xaxes(title_text="Frequency (THz)")
-            fig.update_yaxes(title_text="Phase (rad)")
+            fig.update_yaxes(title_text=phase_label())
             st.plotly_chart(base_layout(fig, height=400, title="Reflection phase", uirev='fit_s2'), width="stretch")
         else:
             st.info("Run step 1 to see the phase comparison.")
@@ -1550,9 +1688,60 @@ def fit_section(Rm, F, show_err):
 # ==========================================
 # TAB 2 (TRANSMISSION)
 # ==========================================
+T_HELP = {
+    'thick_analytic': "Fresnel coefficients taken as real (weak absorption): n from the phase, k from the amplitude, in closed form. "
+                      "The quickest estimate; biased where k is not small compared with n.",
+    'thick': "Exact inversion of the complex Fresnel coefficients and propagation. The echoes of the sample are outside the "
+             "FFT time window (cut by the window in Tab 1).",
+    'echoes': "As the thick sample, plus M round trips inside the sample within the FFT window: use it when the window "
+              "holds the first M Fabry-Pérot echoes.",
+    'thin': "Infinite Fabry-Pérot sum: all the echoes of the sample overlap with the main pulse (thin sample, or a window "
+            "long enough to hold all of them).",
+    'general': "Sample on a substrate, with M₁ echoes in the substrate and M₂ in the sample within the window. The reference "
+               "is the bare substrate.",
+    'tinkham': "Film much thinner than the wavelength on a substrate (or free-standing): σ = (1 + n_sub)/(Z₀d)·(1/T − 1). "
+               "ñ of the film is obtained from σ and the film ε∞.",
+}
+
+
+def trans_inputs():
+    """Parameters of the transmission model (Tab 2), with the thickness in m."""
+    model = ss.t_model
+    use_sub = ss.t_sub or model == 'general'
+    n1 = complex(ss.t_n1_re, ss.t_n1_k) if use_sub else 1.0 + 0j
+    return dict(model=model, d2=ss.t_d_um * 1e-6, n1=n1, d1=ss.t_d1_um * 1e-6 if model == 'general' else 0.0, n3=1.0,
+                M1=int(ss.t_M1), M2=int(ss.t_M2), eps_inf_film=float(ss.t_epsinf_film))
+
+
+def invert_model(key, fb, Ab, Pb, Aeb, Peb, p):
+    kw = {k: v for k, v in p.items() if k not in ('model', 'd2')}
+    with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
+        return invert_transmission_with_errors(key, fb, Ab, Pb, p['d2'], amp_err=Aeb, phase_err=Peb, **kw)
+
+
+def echo_caption(fb, Ab, Pb, F, p):
+    """Round-trip times in the sample (and substrate) against the time left in the FFT window after the sample pulse."""
+    t = ss.tds['t']
+    t_left = min(float(ss.fft_tmax), float(t.max())) - F['t_peak_samp']
+    with np.errstate(divide='ignore', invalid='ignore'):
+        n_est = np.nanmedian(np.real(n_thick_analytic(fb, Ab, Pb, p['d2'], p['n1'], p['n3'])))
+    parts = []
+    if np.isfinite(n_est) and n_est > 0:
+        tau = 2 * n_est * p['d2'] / C_LIGHT * 1e12
+        parts.append(f"sample round trip 2nd/c ≈ {tau:.3g} ps (n ≈ {n_est:.3g}) → **{int(t_left // tau) if tau > 0 else 0}** "
+                     f"echo(es) in the window")
+    if p['model'] == 'general' and p['d1'] > 0:
+        tau1 = 2 * np.real(p['n1']) * p['d1'] / C_LIGHT * 1e12
+        parts.append(f"substrate round trip ≈ {tau1:.3g} ps → **{int(t_left // tau1)}** echo(es)")
+    if parts:
+        st.caption(f"FFT window ends {t_left:.3g} ps after the sample peak: " + "; ".join(parts) + ".")
+
+
 def run_tab2_transmission():
     st.header("2. Transmission Analysis")
-    st.caption("Basic analysis for now: thick, free-standing slab without Fabry-Pérot echoes (n_thick_transp).")
+    st.caption("Inverts the measured T = E_sample/E_reference for the complex refractive index ñ = n + ik of the sample, "
+               "using the transfer functions of Neu & Schmuttenmaer, J. Appl. Phys. 124, 231101 (2018), Sec. VI. The "
+               "reference is the same path without the sample (air, or the bare substrate).")
     if ss.tds is None:
         no_data_info()
         return None
@@ -1560,24 +1749,120 @@ def run_tab2_transmission():
     if err:
         st.error(f"FFT failed (Tab 1): {err}")
         return None
-    c1, c2, c3, _, _ = st.columns(5)
+    phase_baseline_control()
+    c1, c2, c3, c4, _ = st.columns(5)
     W(c1.number_input, "Analysis f min (THz)", min_value=0.0, step=0.1, key='t_fmin', format="%.2f")
     W(c2.number_input, "Analysis f max (THz)", min_value=0.0, step=0.1, key='t_fmax', format="%.2f")
-    W(c3.number_input, "Sample thickness d (µm)", min_value=0.001, step=10.0, key='t_d_um', format="%.3f")
+    W(c3.number_input, "Thickness d (µm)", min_value=0.0001, step=10.0, key='t_d_um', format="%.4f",
+      help="Thickness of the sample (or of the film, for Tinkham).")
+    W(c4.number_input, "Phase offset (× 2π)", step=1, key='t_n2pi',
+      help="Adds 2πm to the measured phase, if the unwrapping missed whole turns at low frequency.")
+
+    left, right = st.columns([3, 2])
+    with left:
+        W(st.radio, "Transmission model", list(T_MODELS), key='t_model', format_func=lambda k: T_MODELS[k])
+        st.caption(T_HELP[ss.t_model])
+    with right:
+        model = ss.t_model
+        if model == 'general':
+            st.caption("Substrate (reference: bare substrate)")
+        else:
+            W(st.checkbox, "Sample on a substrate (reference: bare substrate)", key='t_sub',
+              help="The sample sits on the exit side of a substrate of index n_sub; the reference goes through the bare "
+                   "substrate.")
+        if ss.t_sub or model == 'general':
+            s1, s2, s3 = st.columns(3)
+            W(s1.number_input, "n_sub", min_value=0.01, step=0.01, key='t_n1_re', format="%.4f")
+            W(s2.number_input, "k_sub", min_value=0.0, step=0.001, key='t_n1_k', format="%.4f")
+            if model == 'general':
+                W(s3.number_input, "d_sub (µm)", min_value=0.0, step=10.0, key='t_d1_um', format="%.2f")
+        e1, e2, _ = st.columns(3)
+        if model == 'general':
+            W(e1.number_input, "M₁ (substrate echoes)", min_value=0, step=1, key='t_M1')
+        if model in ('echoes', 'general'):
+            W(e2.number_input, "M₂ (sample echoes)", min_value=0, step=1, key='t_M2')
+        if model == 'tinkham':
+            W(e1.number_input, "Film ε∞", step=0.5, key='t_epsinf_film', format="%.3f",
+              help="Background permittivity of the film, used only to give ñ (and ε) of the film from σ. Use the same "
+                   "value for 'ε∞ removed from σ' in Tab 3 to get back the Tinkham σ.")
+
     f, A, P, Ae, Pe = F['X'][:5]
-    band = (f >= ss.t_fmin) & (f <= ss.t_fmax)
+    band = (f >= ss.t_fmin) & (f <= ss.t_fmax) & (f > 0)
     if band.sum() < 3:
         st.error("The analysis range contains fewer than 3 frequency points.")
         return None
-    fb = f[band]
-    n = n_thick_transp(fb, A[band], P[band], ss.t_d_um * 1e-6, nsub=1)
+    fb, Ab, Pb, Aeb, Peb = f[band], A[band], P[band] + 2 * np.pi * int(ss.t_n2pi), Ae[band], Pe[band]
+    p = trans_inputs()
+    if p['d2'] <= 0:
+        st.error("The thickness must be positive.")
+        return None
+    if model != 'tinkham':
+        echo_caption(fb, Ab, Pb, F, p)
+    inv = invert_model(model, fb, Ab, Pb, Aeb, Peb, p)
+    n = inv['n']
+    bad = ~np.isfinite(n) | (inv['resid'] > 1e-6)
+    if np.any(bad):
+        st.warning(f"The inversion did not converge at {bad.sum()} of {len(fb)} frequencies (shown as gaps). Check the "
+                   f"thickness, the phase offset and the number of echoes; with echoes, T(ñ) is not one-to-one and the "
+                   f"iteration can land on another branch.")
+        n = np.where(bad, np.nan + 1j * np.nan, n)
+
+    # Measured T and T recomputed from the extracted ñ
+    with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
+        lt = log_T_model(model, n, fb, p['d2'], p['n1'], p['d1'], p['n3'], p['M1'], p['M2'], p['eps_inf_film'])
+    base = phase_baseline(fb)
     fig = make_subplots(rows=1, cols=2, subplot_titles=["|T(ω)|", "Phase φ_T(ω)"])
-    add_trace_err(fig, fb, A[band], Ae[band], "|T|", COLORS['data'], 1, 1, ss.p_err)
-    add_trace_err(fig, fb, P[band], Pe[band], "φ_T", COLORS['corr'], 1, 2, ss.p_err)
+    add_trace_err(fig, fb, Ab, Aeb, "Measured", COLORS['data'], 1, 1, ss.p_err, legendgroup='meas')
+    add_trace_err(fig, fb, Pb - base, Peb, "Measured", COLORS['data'], 1, 2, ss.p_err, legendgroup='meas', showlegend=False)
+    fig.add_trace(go.Scatter(x=fb, y=np.exp(np.real(lt)), mode='lines', name='Model T(ñ)', legendgroup='mod',
+                             line=dict(color=COLORS['model'], dash='dash')), row=1, col=1)
+    fig.add_trace(go.Scatter(x=fb, y=np.imag(lt) - base, mode='lines', name='Model T(ñ)', legendgroup='mod', showlegend=False,
+                             line=dict(color=COLORS['model'], dash='dash')), row=1, col=2)
     fig.update_xaxes(title_text="Frequency (THz)")
-    st.plotly_chart(base_layout(fig, height=380, title="Transmission in the analysis range", uirev='t2t'), width="stretch")
-    return {'f': fb, 'n': n, 'R': None, 'model': None, 'method': 'Thick slab (transmission)', 'theta': 0.0, 'pol': 's',
-            'aerr': None, 'perr': None}
+    fig.update_yaxes(title_text="|T|", row=1, col=1)
+    fig.update_yaxes(title_text=phase_label().replace("φ", "φ_T"), row=1, col=2)
+    st.plotly_chart(base_layout(fig, height=380, title="Transmission in the analysis range (model: T recomputed from the "
+                                "extracted ñ)", uirev='t2t'), width="stretch")
+
+    # Extracted dielectric function ε = ñ², with the other models for comparison
+    others = [k for k in T_MODELS if k != model]
+    W(st.multiselect, "Compare with the models", others, key='t_compare', format_func=lambda k: T_MODELS[k],
+      help="Overlays ε from other models (with the same parameters) on the plot below.")
+    eps = n**2
+    eps_err = None
+    if Aeb is not None and Peb is not None:
+        dA, dP = 2 * n * inv['dn_damp'], 2 * n * inv['dn_dphase']   # dε = 2ñ dñ
+        eps_err = (np.sqrt((dA.real * Aeb)**2 + (dP.real * Peb)**2) + 1j * np.sqrt((dA.imag * Aeb)**2 + (dP.imag * Peb)**2))
+    fig = make_subplots(rows=1, cols=2, subplot_titles=["ε₁", "ε₂"])
+    add_trace_err(fig, fb, np.real(eps), None if eps_err is None else np.real(eps_err), T_MODELS[model], COLORS['real'], 1, 1,
+                  ss.p_err, legendgroup='sel')
+    add_trace_err(fig, fb, np.imag(eps), None if eps_err is None else np.imag(eps_err), T_MODELS[model], COLORS['imag'], 1, 2,
+                  ss.p_err, legendgroup='sel', showlegend=False)
+    palette = ['#2ca02c', '#9467bd', '#ff7f0e', '#8c564b', '#7f7f7f']
+    for i, k in enumerate([k for k in ss.t_compare if k in others]):
+        nk = invert_model(k, fb, Ab, Pb, None, None, p)['n']
+        ek = np.where(np.isfinite(nk), nk**2, np.nan)
+        for col, y in ((1, np.real(ek)), (2, np.imag(ek))):
+            fig.add_trace(go.Scatter(x=fb, y=y, mode='lines', name=T_MODELS[k], legendgroup=k, showlegend=col == 1,
+                                     line=dict(color=palette[i % len(palette)], dash='dot')), row=1, col=col)
+    fig.update_xaxes(title_text="Frequency (THz)")
+    fig.update_yaxes(title_text="ε₁", row=1, col=1)
+    fig.update_yaxes(title_text="ε₂", row=1, col=2)
+    st.plotly_chart(base_layout(fig, height=380, title="Extracted dielectric function ε = ε₁ + iε₂ = ñ²", uirev='t2n'),
+                    width="stretch")
+    if model == 'tinkham':
+        st.caption(f"Sheet conductivity at {fb[len(fb) // 2]:.2f} THz: σd = {inv['sig_sheet'][len(fb) // 2]:.3g} S.")
+
+    d_txt = f"d = {ss.t_d_um:g} µm"
+    if ss.t_sub or model == 'general':
+        d_txt += f", substrate ñ = {p['n1'].real:g} + {p['n1'].imag:g}i" + (f", {ss.t_d1_um:g} µm" if model == 'general' else "")
+    if model in ('echoes', 'general'):
+        d_txt += (f", M₁ = {p['M1']}" if model == 'general' else "") + f", M₂ = {p['M2']}"
+    keep = ~bad
+    dn = (inv['dn_damp'][keep], inv['dn_dphase'][keep])
+    return {'f': fb[keep], 'n': n[keep], 'dn': dn, 'R': None, 'model': None, 'method': f"{T_MODELS[model]}; {d_txt}",
+            'theta': 0.0, 'pol': 's', 'aerr': Aeb[keep], 'perr': Peb[keep],
+            'T_amp': Ab[keep], 'T_phase': Pb[keep], 'transmission': True}
 
 
 # ==========================================
@@ -1605,7 +1890,8 @@ def run_tab3(result):
     if result is None:
         st.info("Complete the analysis in Tab 2 first.")
         return
-    st.caption(f"Phase correction: **{result['method']}**")
+    trans = result.get('transmission', False)
+    st.caption(f"{'Transmission model' if trans else 'Phase correction'}: **{result['method']}**")
     c1, c2, c3, c4, c5 = st.columns(5)
     W(c1.selectbox, "Frequency unit", list(X_UNITS.keys()), key='res_xunit')
     W(c2.selectbox, "Conductivity unit", list(SIG_UNITS.keys()), key='res_sig_unit')
@@ -1623,9 +1909,13 @@ def run_tab3(result):
 
     f = result['f']
     q, qe = response_from(f, R=result.get('R'), n=result.get('n'), aerr=result.get('aerr'), perr=result.get('perr'),
-                          theta=result['theta'], pol=result['pol'], eps_inf=float(ss.res_epsinf))
+                          theta=result['theta'], pol=result['pol'], eps_inf=float(ss.res_epsinf), dn=result.get('dn'))
     neg = np.mean(np.imag(q['n']) < 0)
-    if neg > 0.05:
+    if neg > 0.05 and trans:
+        st.warning(f"k < 0 (gain, unphysical for a passive sample) in {100 * neg:.0f}% of the analysis range. Check the "
+                   f"thickness, the reference (with a substrate, the reference must be the bare substrate) and the number "
+                   f"of echoes in Tab 2.")
+    elif neg > 0.05:
         st.warning(f"k < 0 (gain, unphysical for a passive sample) in {100 * neg:.0f}% of the analysis range. Check the phase "
                    f"correction: e.g. for KK, f_end should lie above the resonances of the sample; for the model fit, the model "
                    f"may be missing a term.")
@@ -1673,6 +1963,10 @@ def run_tab3(result):
         out['R_phase_corr'] = np.unwrap(np.angle(result['R']))
         if result.get('aerr') is not None:
             out['R_amp_err'], out['R_phase_err'] = result['aerr'], result['perr']
+    if result.get('T_amp') is not None:
+        out['T_amp'], out['T_phase'] = result['T_amp'], result['T_phase']
+        if result.get('aerr') is not None:
+            out['T_amp_err'], out['T_phase_err'] = result['aerr'], result['perr']
     for k, (a, b) in {'n': ('n', 'k'), 'eps': ('eps1', 'eps2'), 'sig': ('sig1_S_per_m', 'sig2_S_per_m')}.items():
         out[a], out[b] = np.real(q[k]), np.imag(q[k])
         if qe[k] is not None:
