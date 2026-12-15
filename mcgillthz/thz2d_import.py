@@ -544,3 +544,122 @@ def load_thz2d_scan(name, config=None, **kwargs):
                 time_convention=cfg.get('time_convention', 'steady'), verbose=False)
     opts.update(kwargs)
     return THzExpNew(name, **opts)
+
+
+# ----------------------------------------------------------------------------- single blocks (.npz)
+def is_thz2d_block(path):
+    """True for a block saved by the acquisition program (Save current / autosave, ``.npz``). Calibration scans
+    (``*_scan.npz``) are not blocks."""
+    p = str(path).lower()
+    return p.endswith('.npz') and not p.endswith('_scan.npz')
+
+
+class THzBlockNPZ:
+    """One block saved by the thz2d acquisition program (``.npz``: Save current / autosave), with the structure of
+    ``THzExp``: DataFrames ``A``, ``B``, ``AB`` and ``NL`` with a ``time`` column and a single delay column, τ = 0.
+    Meant as a reference scan (linear THz-TDS), which only needs the A and B traces at one delay.
+
+    The block holds, per channel, its time axis ``t_<ch>_ps``, the balanced signal ``S_<ch>`` (fractions of
+    (I+ - I-)/(I+ + I-), already divided by the intensity calibration in use, if any) and its standard error
+    ``S_<ch>_sem``. The values are converted to % (as ``THzExpNew``).
+
+    zero : 'AB max' (default) or 'header'
+        'AB max': t = 0 at the largest |AB| in the central ``time_window_pct`` of the trace (as ``THzExpNew``).
+        'header': t as saved by the program (its time-zero pixel).
+    """
+
+    def __init__(self, path, zero='AB max', time_window_pct=0.75, verbose=False):
+        self.base = str(path)
+        self.name = os.path.splitext(self.base)[0]
+        self.calibration_file = None
+        self.units = '%'
+        self.time_convention = 'steady'
+        self.warnings = []
+        with np.load(self.base, allow_pickle=False) as z:
+            missing = [c for c in CHANNELS if f'S_{c}' not in z.files or f't_{c}_ps' not in z.files]
+            if missing:
+                raise ValueError(f'{os.path.basename(self.base)} is not a block saved by the acquisition program '
+                                 f'(no S_{missing[0]} / t_{missing[0]}_ps; a calibration scan cannot be a reference)')
+            t = np.asarray(z['t_AB_ps'], float)
+            sig, sem = {}, {}
+            for c in CHANNELS:
+                tc = np.asarray(z[f't_{c}_ps'], float)
+                s = PERCENT * np.asarray(z[f'S_{c}'], float)
+                e = PERCENT * np.asarray(z[f'S_{c}_sem'], float) if f'S_{c}_sem' in z.files else np.full_like(s, np.nan)
+                if tc.shape != t.shape or not np.allclose(tc, t):      # not expected: one time axis for all channels
+                    order = np.argsort(tc)
+                    s, e = np.interp(t, tc[order], s[order]), np.interp(t, tc[order], e[order])
+                sig[c], sem[c] = s, e
+            cal = str(z['intensity_calibration']) if 'intensity_calibration' in z.files else ''
+            n_cycles = int(z['n_cycles']) if 'n_cycles' in z.files else None
+            stage = [float(v) for v in z['stage_mm']] if 'stage_mm' in z.files else [np.nan, np.nan]
+            stamp = str(z['timestamp']) if 'timestamp' in z.files else ''
+        if t.size < 2:
+            raise ValueError(f'{os.path.basename(self.base)} holds no trace')
+        order = np.argsort(t)
+        t = t[order]
+        sig = {c: v[order] for c, v in sig.items()}
+        sem = {c: v[order] for c, v in sem.items()}
+        if not cal:
+            self.warnings.append(f'{os.path.basename(self.base)} was saved without the intensity calibration '
+                                 '(none was in use in the acquisition program).')
+
+        L = len(t)
+        if zero == 'AB max':
+            r_start = int(max(0, (L * (1 - time_window_pct)) // 2))
+            r_end = int(min(L, (L * (1 + time_window_pct)) // 2))
+            self.t0_index = int(r_start + np.argmax(np.abs(sig['AB'][r_start:r_end])))
+            t = t - t[self.t0_index]
+        else:
+            self.t0_index = int(np.argmin(np.abs(t)))
+        self.zero = zero
+        self.tau0_index = 0
+        self.delay_ps = np.array([0.0])
+        self.tau_step = self.base_tau_step = 0.0
+        self.tau_sign = 1.0
+
+        def to_df(v):
+            return pd.DataFrame({'time': t, 0.0: v})
+
+        self.A, self.B, self.AB = to_df(sig['A']), to_df(sig['B']), to_df(sig['AB'])
+        self.NL = to_df(sig['AB'] - sig['A'] - sig['B'])
+        self.sem = {c: to_df(v) for c, v in sem.items()}
+        self.has_background = self.has_leak = False
+        self.bg_df = self.leak_df = None
+        self.ft_data = self.freq_t = self.freq_tau = None
+        self.metadata = {
+            'scans': 1,
+            'file': os.path.basename(self.base),
+            'program': 'thz2d acquisition program, single block (.npz)',
+            'units': '% of (I+ - I-)/(I+ + I-) (the file holds fractions; x100 on loading)',
+            'intensity calibration': cal or 'none (not in use when it was measured)',
+            'cycles': n_cycles,
+            'stage1': stage[0],
+            'stage2': stage[1] if len(stage) > 1 else np.nan,
+            'timestamp': stamp,
+            'zero': 'file (time-zero pixel)' if zero != 'AB max' else 'largest |AB|',
+        }
+        if verbose:
+            self.summary()
+
+    def summary(self):
+        print(f"Block: {self.base}")
+        print(f"Channels (%): AB, A, B, NL ({len(self.A)} points, one delay)")
+        for w in self.warnings:
+            print(f"Warning: {w}")
+
+
+def load_reference_scan(path, config=None):
+    """A reference scan for the linear THz-TDS of the 2D GUIs, from any of: a block saved by the acquisition
+    program (``.npz``), a 2D scan of the acquisition program (``NAME_AB.csv`` ... or its base) or an old (LabVIEW)
+    scan. Blocks use the ``zero_reference`` of ``config`` ('AB max' or 'header'); 2D scans all its loading options."""
+    if is_thz2d_block(path):
+        return THzBlockNPZ(path, zero=dict(config or {}).get('zero_reference', 'AB max'))
+    if str(path).lower().endswith('.npz'):
+        raise ValueError(f'{os.path.basename(str(path))} is a calibration scan of the acquisition program, '
+                         'not a block: it cannot be a reference')
+    base = thz2d_base(path)
+    try:
+        return load_thz2d_scan(base, config=config)
+    except ValueError:      # not a file of the new program: read it as old (LabVIEW) data
+        return THzExp(base, calibration_file=None, shift_times=True, verbose=False)

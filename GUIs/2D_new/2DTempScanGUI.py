@@ -21,7 +21,7 @@ if parent_dir not in sys.path:
 # --- IMPORT USER PACKAGE ---
 try:
     from mcgillthz.twodim_analysis import THzExp, window_2d, apply_2d_gaussian_filter
-    from mcgillthz.thz2d_import import load_thz2d_scan, extract_thz2d_bases, pick_thz2d_sets
+    from mcgillthz.thz2d_import import load_thz2d_scan, extract_thz2d_bases, pick_thz2d_sets, load_reference_scan
     from mcgillthz.fft_utils import do_fft_all_taus, do_fft
     from mcgillthz.tds_analysis import get_T_tds
 except ImportError as e:
@@ -70,16 +70,17 @@ if 't4_trend_method' not in st.session_state:
     st.session_state.t4_trend_method = 'Maximum'
 
 # --- HELPER FUNCTIONS ---
-def select_multiple_files():
-    script = """
+def select_multiple_files(title="Select 2D Data Files to Import", filetypes=(("CSV Files", "*.csv"),)):
+    filetypes = list(filetypes) + [("All Files", "*.*")]
+    script = f"""
 import tkinter as tk
 from tkinter import filedialog
 root = tk.Tk()
 root.attributes('-topmost', True)
 root.withdraw()
 file_paths = filedialog.askopenfilenames(
-    title="Select 2D Data Files to Import",
-    filetypes=[("CSV Files", "*.csv"), ("All Files", "*.*")]
+    title="{title}",
+    filetypes={filetypes!r}
 )
 print("|".join(file_paths))
 """
@@ -766,16 +767,17 @@ with tab5:
         c_ref1, c_ref2 = st.columns([1, 4])
         with c_ref1:
             if st.button("📁 Add Reference(s)", width="stretch", key="add_ref_btn"):
-                ref_paths = select_multiple_files()
+                ref_paths = select_multiple_files(
+                    "Select Reference(s): 2D scan files (e.g. Ref_AB.csv) or saved blocks (.npz)",
+                    filetypes=(("2D scans or blocks", "*.csv *.npz"), ("CSV Files", "*.csv"), ("Saved blocks", "*.npz")))
                 if ref_paths:
+                    # 2D scans: one file set per scan; blocks of the acquisition program (.npz): each file
                     ref_bases, _ = pick_thz2d_sets(extract_thz2d_bases(ref_paths))
-                    for rb in ref_bases:
+                    ref_blocks = sorted(p for p in ref_paths if p.lower().endswith('.npz'))
+                    for rb in ref_bases + ref_blocks:
                         name = os.path.basename(rb)
                         try:
-                            try:
-                                st.session_state.linear_refs[name] = load_thz2d_scan(rb, config=st.session_state.config_loaded)
-                            except ValueError:      # not a file of the new program: read it as old (LabVIEW) data
-                                st.session_state.linear_refs[name] = THzExp(rb, calibration_file=None, shift_times=True, verbose=False)
+                            st.session_state.linear_refs[name] = load_reference_scan(rb, config=st.session_state.config_loaded)
                         except Exception as e:
                             st.error(f"Error loading reference {name}: {e}")
                     st.rerun()

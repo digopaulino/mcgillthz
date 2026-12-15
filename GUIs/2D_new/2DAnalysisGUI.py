@@ -21,7 +21,7 @@ if parent_dir not in sys.path:
 # --- IMPORT USER PACKAGE ---
 try:
     from mcgillthz.twodim_analysis import THzExp, window_2d, apply_2d_gaussian_filter
-    from mcgillthz.thz2d_import import load_thz2d_scan, thz2d_base
+    from mcgillthz.thz2d_import import load_thz2d_scan, thz2d_base, load_reference_scan, is_thz2d_block
     from mcgillthz.fft_utils import do_fft_all_taus, do_fft
     from mcgillthz.tds_analysis import get_T_tds
 except ImportError as e:
@@ -168,7 +168,8 @@ def reset_downstream(scan):
     st.session_state.t1_fig = None
 
 
-def select_file(title="Select a 2D Data File"):
+def select_file(title="Select a 2D Data File", filetypes=(("CSV Files", "*.csv"),)):
+    filetypes = list(filetypes) + [("All Files", "*.*")]
     script = f"""
 import tkinter as tk
 from tkinter import filedialog
@@ -177,7 +178,7 @@ root.attributes('-topmost', True)
 root.withdraw()
 file_path = filedialog.askopenfilename(
     title="{title}",
-    filetypes=[("CSV Files", "*.csv"), ("All Files", "*.*")]
+    filetypes={filetypes!r}
 )
 print(file_path)
 """
@@ -997,12 +998,22 @@ with tab3:
         col_ref_btn, col_ref_path = st.columns([1, 4])
         with col_ref_btn:
             if st.button("📁 Browse Reference", width="stretch"):
-                ref_path = select_file("Select a Reference Data File (e.g. Ref_AB.csv)")
+                ref_path = select_file("Select a Reference: 2D scan file (e.g. Ref_AB.csv) or saved block (.npz)",
+                                       filetypes=(("2D scan or block", "*.csv *.npz"), ("CSV Files", "*.csv"),
+                                                  ("Saved blocks", "*.npz")))
                 if ref_path:
-                    st.session_state.ref_base_name = thz2d_base(ref_path)
+                    # a block (.npz) is kept as the file; a 2D scan as its base (NAME of NAME_AB.csv ...)
+                    st.session_state.ref_base_name = ref_path if ref_path.lower().endswith('.npz') else thz2d_base(ref_path)
+                    st.session_state.ref_scan = None
                     st.rerun()
         with col_ref_path:
-            st.text_input("Reference Path", value=st.session_state.ref_base_name, disabled=True)
+            st.text_input("Reference Path", value=st.session_state.ref_base_name, disabled=True,
+                          help="A 2D scan (any of its NAME_A / NAME_B / NAME_AB csv files; its first delay is used) "
+                               "or a single block saved by the acquisition program (.npz: "
+                               "Save current / autosave), whose A and B traces are used.")
+        if is_thz2d_block(st.session_state.ref_base_name):
+            st.caption("Reference is a single block (.npz) of the acquisition program: its A and B traces are used "
+                       "(converted from fractions to %).")
 
         if st.session_state.ref_base_name:
             c_tds1, c_tds2 = st.columns(2)
@@ -1055,10 +1066,9 @@ with tab3:
 
                 # Compute Reference FFTs
                 if st.session_state.ref_base_name:
-                    try:
-                        ref_scan = load_thz2d_scan(st.session_state.ref_base_name, config=st.session_state)
-                    except ValueError:      # not a file of the new program: read it as old (LabVIEW) data
-                        ref_scan = THzExp(st.session_state.ref_base_name, calibration_file=None, shift_times=True, verbose=False)
+                    ref_scan = load_reference_scan(st.session_state.ref_base_name, config=st.session_state)
+                    for w in getattr(ref_scan, 'warnings', []):
+                        st.warning(f"Reference: {w}")
 
                     ref_fft_A, _ = do_fft_all_taus(ref_scan.A, window=w_type_backend, 
                                             min_time=st.session_state['fft_min_time'], 
