@@ -99,7 +99,8 @@ REFL_DEFAULTS = {
 TRANS_DEFAULTS = {'t_fmin': 0.3, 't_fmax': 2.5, 't_d_um': 500.0, 't_n2pi': 0, 't_model': 'thick', 't_sub': False,
                   't_n1_re': 3.418, 't_n1_k': 0.0, 't_d1_um': 500.0, 't_M1': 1, 't_M2': 1, 't_epsinf_film': 1.0,
                   't_compare': []}
-RES_DEFAULTS = {'res_xunit': 'THz', 'res_sig_unit': 'S/cm', 'res_epsinf': 1.0, 'res_err': True, 'res_model': True}
+RES_DEFAULTS = {'res_xunit': 'THz', 'res_sig_unit': 'S/cm', 'res_epsinf': 1.0, 'res_err': True, 'res_model': True,
+                'res_amax': True, 'res_noise_fmin': 5.0}
 PLOT_DEFAULTS = {'p_fmax': 5.0, 'p_log': True, 'p_err': True, 'p_ph_base': False}
 DEFAULTS = {**IMPORT_DEFAULTS, **FFT_DEFAULTS, **REFL_DEFAULTS, **TRANS_DEFAULTS, **RES_DEFAULTS, **PLOT_DEFAULTS}
 CONFIG_KEYS = list(DEFAULTS.keys()) + ['fit_table']
@@ -1862,7 +1863,7 @@ def run_tab2_transmission():
     dn = (inv['dn_damp'][keep], inv['dn_dphase'][keep])
     return {'f': fb[keep], 'n': n[keep], 'dn': dn, 'R': None, 'model': None, 'method': f"{T_MODELS[model]}; {d_txt}",
             'theta': 0.0, 'pol': 's', 'aerr': Aeb[keep], 'perr': Peb[keep],
-            'T_amp': Ab[keep], 'T_phase': Pb[keep], 'transmission': True}
+            'T_amp': Ab[keep], 'T_phase': Pb[keep], 'transmission': True, 'd': p['d2']}
 
 
 # ==========================================
@@ -1880,6 +1881,29 @@ def complex_fig(x, y, yerr, ymod_x, ymod, title, labels, ylab, show_err, uirev):
     fig.update_yaxes(title_text=ylab[0], row=1, col=1)
     fig.update_yaxes(title_text=ylab[1], row=1, col=2)
     return base_layout(fig, height=360, title=title, uirev=uirev)
+
+
+def dynamic_range(f, noise_fmin):
+    """Dynamic range of the reference spectrum, DR(f) = |E_ref(f)| / noise floor, with the noise floor taken as the median
+    |E_ref| at f >= noise_fmin (Tab 1 FFT). Returns DR at f, the noise floor and the frequency where the floor starts."""
+    F, err = get_fft()
+    if err:
+        return None, None, None
+    fr, Ar = F['ref_fft'][0], F['ref_fft'][1]
+    sel = fr >= noise_fmin
+    if sel.sum() < 5:                        # not enough points above noise_fmin: use the top 20% of the spectrum
+        noise_fmin = float(fr[int(0.8 * len(fr))])
+        sel = fr >= noise_fmin
+    floor = float(np.median(Ar[sel]))
+    return np.interp(f, fr, Ar) / floor, floor, noise_fmin
+
+
+def alpha_max(n_re, d, DR):
+    """Largest measurable absorption coefficient (cm⁻¹), α_max = (2/d) ln[DR · 4n/(n + 1)²] (Jepsen & Fischer,
+    Opt. Lett. 30, 29 (2005)), with d in m; NaN where the argument of the log is below 1."""
+    arg = DR * 4 * n_re / (n_re + 1)**2
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return np.where(arg > 1, 2 / (d * 100) * np.log(arg), np.nan)
 
 
 def run_tab3(result):
@@ -1906,6 +1930,23 @@ def run_tab3(result):
     c4.markdown("<div style='height:1.7rem'></div>", unsafe_allow_html=True)
     W(c4.checkbox, "Error bands", key='res_err')
     W(c5.checkbox, "Show model", key='res_model', disabled=not has_model)
+    amax = None
+    if trans and result.get('d'):
+        c1, c2, c3, _, _ = st.columns(5)
+        W(c1.number_input, "Noise floor from f ≥ (THz)", min_value=0.0, step=0.5, key='res_noise_fmin', format="%.2f",
+          help="The noise floor is the median reference amplitude above this frequency (Tab 1 FFT), and the dynamic range "
+               "is DR(f) = |E_ref(f)| / noise floor.")
+        c2.markdown("<div style='height:1.7rem'></div>", unsafe_allow_html=True)
+        W(c2.checkbox, "Show α_max", key='res_amax',
+          help="Largest absorption coefficient the measurement can resolve, α_max = (2/d)·ln[DR·4n/(n+1)²] (Jepsen & "
+               "Fischer, Opt. Lett. 30, 29 (2005)). Above it, the transmitted field is below the noise floor and α is "
+               "not reliable.")
+        DR, floor, fn = dynamic_range(result['f'], float(ss.res_noise_fmin))
+        if DR is not None:
+            amax = alpha_max(np.real(result['n']), result['d'], DR)
+            i = int(np.argmax(DR))
+            c3.caption(f"Noise floor from f ≥ {fn:.2f} THz. Peak DR = {DR[i]:.3g} ({20 * np.log10(DR[i]):.0f} dB) at "
+                       f"{result['f'][i]:.2f} THz.")
 
     f = result['f']
     q, qe = response_from(f, R=result.get('R'), n=result.get('n'), aerr=result.get('aerr'), perr=result.get('perr'),
@@ -1951,8 +1992,12 @@ def run_tab3(result):
         lq = q['alpha'] + 1j * q['loss']
         le = None if qe['alpha'] is None else np.real(qe['alpha']) + 1j * np.real(qe['loss'])
         lm = None if mod is None else mod['alpha'] + 1j * mod['loss']
-        st.plotly_chart(complex_fig(f * xs, lq, le, fd * xs, lm, "Absorption coefficient and loss function",
-                                    ["α (cm⁻¹)", "−Im(1/ε)"], ["α (cm⁻¹)", "−Im(1/ε)"], show_err, 'r3_abs'), width="stretch")
+        fig = complex_fig(f * xs, lq, le, fd * xs, lm, "Absorption coefficient and loss function",
+                          ["α (cm⁻¹)", "−Im(1/ε)"], ["α (cm⁻¹)", "−Im(1/ε)"], show_err, 'r3_abs')
+        if amax is not None and ss.res_amax:
+            fig.add_trace(go.Scatter(x=f * xs, y=amax, mode='lines', name='α_max',
+                                     line=dict(color=COLORS['win'], dash='dash')), row=1, col=1)
+        st.plotly_chart(fig, width="stretch")
 
     # Export
     out = pd.DataFrame({'freq_THz': f})
@@ -1972,6 +2017,8 @@ def run_tab3(result):
         if qe[k] is not None:
             out[a + '_err'], out[b + '_err'] = np.real(qe[k]), np.imag(qe[k])
     out['alpha_cm-1'], out['loss'] = q['alpha'], q['loss']
+    if amax is not None:
+        out['alpha_max_cm-1'] = amax
     if has_model:
         nmf = n_from_eps(eps_model(f, result['model']['terms'], result['model']['params']))
         out['model_n'], out['model_k'] = np.real(nmf), np.imag(nmf)
