@@ -43,28 +43,32 @@ All GUIs are built with Streamlit and live in the *GUIs/* folder. After running 
 | `TDSAnalysisGUI` | THz time-domain spectroscopy, in transmission or reflection: FFT, phase correction, transmission/reflection coefficients and response functions (refractive index, conductivity, ...). Reads lock-in `.d2*` files and 2D-THz camera data from both acquisition programs: it tells them apart by the file (`.npz` blocks and csv headers with `Time zero pixel` come from the new program) and asks for a calibration file only for the old program's data. |
 | `TRTSAnalysisGUI` | Time-resolved THz spectroscopy: imports and averages raw pump-probe data, and extracts the photoinduced material response. |
 
-The 2D THz GUIs come in two sets, one for each acquisition program:
+## 2D THz GUIs
 
-* *GUIs/2D_new/* - for data taken with the new Python acquisition program (2DTHzCode, `thz2d`). Its files are already intensity-calibrated, and the scans exported from its post-processing tab (`PREFIX_avg_cor_AB.csv` ...) already have the leak removed, so these GUIs have no calibration or leak-subtraction step. They read the time axis and delays from the file header, and always load what is available: the leaked-background file (`PREFIX_..._bg.csv`, next to the data or in its `raw_files` folder) and the export's leak (`NAME_leak.csv`). The data are shown processed by default; tab 2 of `2DAnalysisGUI` can show them with the background and/or the leak still present, and can also remove a still background as the B2 window of the old GUIs (the NL averaged over τ in a rectangular window of lab probe time and τ, by default the last 2 ps and the last ps, removed from every delay). The program saves fractions of (I+ − I−)/(I+ + I−); they are converted to % on loading, as in the old data. On loading, `2DAnalysisGUI` asks for a time convention: *Steady nonlinearity* (as the old GUIs: a larger τ moves pulse A back in time, away from pulse B) or *Moving nonlinearity* (τ flipped, so pulse A and the nonlinear signal move to later probe times, and the probe time becomes t − τ so they stay put). Every following tab, and the batch / temperature / field GUIs through `analysis_config.json`, use the convention chosen. Launchers: `run_<GUI name>`.
-* *GUIs/2D_old/* - for data taken with the old LabVIEW program. Launchers: `run_<GUI name>_old`.
+Two GUIs analyze 2D THz scans of the new Python acquisition program (2DTHzCode, `thz2d`). They work as the TDS and TRTS GUIs: the data are chosen and loaded in the sidebar, every tab updates live (each step is cached and only recalculated when its inputs change), and the fits run live as their settings change.
 
-| GUI | New | Old | What it does |
-|---|---|---|---|
-| `2DCalibrationGUI` | | ✓ | Generates the calibration file for the 2D THz setup (the new program calibrates while measuring). |
-| `2DAverageGUI` | | ✓ | Batch phase-flip correction, averaging and merging of 2D THz scans (the new program does this in its post-processing tab). |
-| `2DAnalysisGUI` | ✓ | ✓ | Full analysis of a single 2D THz scan: import, leaked-channel subtraction (old) or processed/unprocessed view (new), individual FFTs and THz-TDS, windowing, 2D FFT and filtering, with PDF report export. |
-| `2DBatchAnalysisGUI` | ✓ | ✓ | Analyzes and compares a batch of 2D THz scans against any parameter. |
-| `2DFieldScanGUI` | ✓ | ✓ | Compares 2D THz scans taken at different THz field strengths. |
-| `2DTempScanGUI` | ✓ | ✓ | Compares 2D THz scans taken at different temperatures. |
+| GUI | What it does |
+|---|---|
+| `2DAnalysisGUI` | One scan, in 10 tabs: **1** time-domain maps of A, B, AB and NL, traces at one delay, pulse and NL amplitudes against τ; **2** leaked background and pulse-A leak (present or removed), still-background removal; **3** linear THz-TDS of pulses A and B (spectra, transmission or reflection against a reference block `.npz` or scan, absorption or n and α) with peak fits of the absorption; **4** 2D window; **5** 2D FFT (amplitude, real, imaginary, phase; normalized by the spectrum of pulse A or B with a noise floor), time-frequency map, projections; **6** cross sections along any lines, with peak fits; **7** peak widths: cuts through a 2D peak along ν_t, ν_τ, the diagonal and the anti-diagonal, fitted with Lorentzian, Gaussian or pseudo-Voigt line shapes (FWHM, homogeneous T₂); **8** Gaussian filter of one peak: filtered maps, spectra at chosen delays, kinetics, and decay fits (mono-/bi-exponential, stretched exponential, damped oscillation, with Γ = 1/(πτ)); **9** χ explorer (wave-mixing terms of χ(2) … χ(7) on the 2D spectrum); **10** HTML / PDF report and export of the processed data (`.npz`). |
+| `2DBatchAnalysisGUI` | A series of scans against **temperature, field, polarization or any other parameter** (chosen in the sidebar; the value of each scan is read from its file name, e.g. `10K`, `A50_B100`, `45deg`, and can be edited). Every scan is processed as in `2DAnalysisGUI`, with the same settings. Tabs: overview (summary, maps, grid of 2D spectra), cross sections (overlays, cut-vs-parameter map, band values), peak fits of the same curve of every scan (2D cut, projections, NL spectrum, filtered spectrum, linear absorption; optionally chained from scan to scan), filter dynamics with decay fits of every scan (optionally tracking a shifting peak), linear THz-TDS, and **Compare Parameters**: every extracted or fitted quantity against the parameter or against each other (polar plot for polarization), with trend fits suited to the dependence (power law, order parameter, Arrhenius, Bose–Einstein, anharmonic decay, Curie–Weiss, cos 2θ, ...). |
 
-The batch, field and temperature GUIs use the `analysis_config.json` that `2DAnalysisGUI` saves in the data folder. When you select every file of a folder in the new-data versions, they use one file set per scan: the exported average (`_avg_cor`) if there is one, then any other export, then the average (`_avg`), then the first repetition.
+The 2D files of the new program are already intensity-calibrated, and the scans exported from its post-processing tab (`PREFIX_avg_cor_AB.csv` ...) already have the leak removed. The GUIs read the time axis and delays from the file header, and load what is available: the leaked-background file (`PREFIX_..._bg.csv`, next to the data or in its `raw_files` folder) and the export's leak (`NAME_leak.csv`). The program saves fractions of (I+ − I−)/(I+ + I−); they are converted to % on loading. On loading you choose the time zeros (largest |AB| or the header) and a time convention: *Steady nonlinearity* (a larger τ moves pulse A back in time, away from pulse B) or *Moving nonlinearity* (τ flipped, so pulse A and the nonlinear signal move to later probe times, and the probe time becomes t − τ so they stay put).
+
+Both GUIs keep their parameters in `analysis_config.json` in the data folder (💾 Save Config / 📂 Load Config in the sidebar; loaded automatically with the data), so the batch GUI processes a series exactly as the single-scan analysis was set up. The file keeps the keys of the earlier 2D GUIs, so their configs still load; values tied to the time convention (time and delay ranges, windows, filter centres) are only loaded for data in the same convention. When several file sets of a scan are in a folder, the GUIs prefer the exported average (`_avg_cor`), then any other export, then the average (`_avg`), then the first repetition. The fit functions they use are in `mcgillthz/twodim_fits.py`.
+
+### Legacy 2D GUIs
+
+The earlier 2D GUIs are kept in *GUIs/2D_legacy/*:
+
+* *2D_legacy/new_data/* - the first GUIs for the new acquisition program (`2DAnalysisGUI`, `2DBatchAnalysisGUI`, `2DFieldScanGUI`, `2DTempScanGUI`). Launchers: `run_<GUI name>_legacy`.
+* *2D_legacy/old_data/* - the GUIs for data taken with the old LabVIEW program, which the new GUIs do not read: `2DCalibrationGUI` (calibration file of the setup), `2DAverageGUI` (phase-flip correction, averaging and merging), `2DAnalysisGUI`, `2DBatchAnalysisGUI`, `2DFieldScanGUI` and `2DTempScanGUI`. Launchers: `run_<GUI name>_old`.
 
 To open a GUI from a terminal instead, run it with Streamlit from the *GUIs/* folder:
 
 ```
 conda activate thz
 cd GUIs
-streamlit run 2D_new/2DAnalysisGUI.py
+streamlit run 2DAnalysisGUI.py
 ```
 
 # File Tree
@@ -79,12 +83,13 @@ In the *mcgillthz/* folder, the separate files are organized as follows:
 - basic_plots.py - Basic functions to do quick standard plots and some interactive plots, including 2D color plots and plots with a slider to help visualizing different pump-probe time delays.
 - twodim_analysis.py - All functions and classes needed to do 2D coherent THz spectroscopy (leak subtraction, windowing, 2D FFTs, filtering, calibration and channel-flip correction).
 - thz2d_import.py - Reads 2D THz scans from the new acquisition program (`THzExpNew`, same structure as `THzExp`), including the leaked background and the export's leak, in %.
+- twodim_fits.py - Fits for 2D THz analysis: multi-peak line shapes (Lorentzian, Gaussian, pseudo-Voigt) for peak positions and widths, decays (exponentials, stretched exponential, damped oscillation) for dynamics, and trends of a fit parameter against temperature, field or angle.
 - scripts/ - Standalone scripts (frequency-domain averaging and 2D calibration) meant to be copied next to the data and edited.
 
 The other folders are:
 
 - *tutorials/* - Jupyter notebooks with all the essential steps for analyzing TDS, TRTS and 2D THz data, with example data in *tutorials/data/*. Open them with the `thz` environment (e.g. `conda activate thz` then `jupyter lab`).
-- *GUIs/* - The Streamlit GUIs described above (2D ones in *2D_new/* and *2D_old/*).
+- *GUIs/* - The Streamlit GUIs described above (`gui2d_common.py` holds the code shared by the two 2D GUIs; the earlier 2D GUIs are in *2D_legacy/*).
 - *GUI-launchers/* - Double-click launchers for the GUIs (*Mac/* and *Windows/*), plus the helper scripts the launchers and installer share.
 - `environment.yml` - The list of packages in the `thz` environment. If you add a package here, also add it to `GUI-launchers/_check_env.py` so the installer can detect when it is missing.
 

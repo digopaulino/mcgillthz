@@ -14,13 +14,14 @@ import matplotlib.pyplot as plt
 
 # --- DYNAMIC PATH RESOLUTION ---
 current_dir = os.path.dirname(os.path.abspath(__file__))
-parent_dir = os.path.dirname(os.path.dirname(current_dir))  # GUIs/2D_old/ -> repository root
+parent_dir = os.path.dirname(os.path.dirname(os.path.dirname(current_dir)))  # GUIs/2D_legacy/<folder>/ -> repository root
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
 # --- IMPORT USER PACKAGE ---
 try:
-    from mcgillthz.twodim_analysis import THzExp, subtract_leak_NL, fit_leak_NL, window_2d, apply_2d_gaussian_filter
+    from mcgillthz.twodim_analysis import THzExp, window_2d, apply_2d_gaussian_filter
+    from mcgillthz.thz2d_import import load_thz2d_scan, extract_thz2d_bases, pick_thz2d_sets, load_reference_scan
     from mcgillthz.fft_utils import do_fft_all_taus, do_fft
     from mcgillthz.tds_analysis import get_T_tds
 except ImportError as e:
@@ -29,7 +30,7 @@ except ImportError as e:
 
 # --- PAGE CONFIGURATION ---
 st.set_page_config(page_title="Temperature Scan Comparison", layout="wide")
-st.title("2D THz Temperature Scan Comparison")
+st.title("2D THz Temperature Scan Comparison · data from the new acquisition program")
 st.markdown("Batch process and compare temperature-dependent 2D THz scans.")
 
 # --- STATE MANAGEMENT ---
@@ -69,16 +70,17 @@ if 't4_trend_method' not in st.session_state:
     st.session_state.t4_trend_method = 'Maximum'
 
 # --- HELPER FUNCTIONS ---
-def select_multiple_files():
-    script = """
+def select_multiple_files(title="Select 2D Data Files to Import", filetypes=(("CSV Files", "*.csv"),)):
+    filetypes = list(filetypes) + [("All Files", "*.*")]
+    script = f"""
 import tkinter as tk
 from tkinter import filedialog
 root = tk.Tk()
 root.attributes('-topmost', True)
 root.withdraw()
 file_paths = filedialog.askopenfilenames(
-    title="Select 2D Data Files to Import",
-    filetypes=[("CSV Files", "*.csv"), ("All Files", "*.*")]
+    title="{title}",
+    filetypes={filetypes!r}
 )
 print("|".join(file_paths))
 """
@@ -102,11 +104,10 @@ print(file_path)
     return result.stdout.strip()
 
 def extract_basenames(file_paths):
-    basenames = set()
-    for p in file_paths:
-        base = p.replace('_AB.csv', '').replace('_A.csv', '').replace('_B.csv', '').replace('_NL.csv', '')
-        basenames.add(base)
-    return list(basenames)
+    """One file set per scan (export of the average > other export > average > first repetition)."""
+    bases, dropped = pick_thz2d_sets(extract_thz2d_bases(file_paths))
+    st.session_state.dropped_sets = dropped
+    return bases
 
 def extract_temperature(filename):
     match = re.search(r'(\d+(?:\.\d+)?)\s*K', filename, re.IGNORECASE)
@@ -191,42 +192,8 @@ def plotly_2d_fft_simple(ft_data, freq_t, freq_tau, title, vmin=0, vmax=None, x_
     return fig
 
 # --- RENDERING FUNCTIONS ---
-def leak_coef_record(params, taus, tau_min, tau_max, method):
-    """Channel-A leak coefficient at the centre tau_c of the fit window, plus its slope dC/dτ."""
-    taus = np.asarray(taus, dtype=float)
-    in_win = taus[(taus > tau_min) & (taus < tau_max)]
-    tau_c = float(in_win.mean()) if in_win.size else 0.5 * (tau_min + tau_max)
-    C = params[0] * np.exp(1j * params[1])
-    dC = params[2] * np.exp(1j * params[3]) if len(params) > 2 else None
-    C_c = C + (dC * tau_c if dC is not None else 0.0)
-    return {'method': method, 'tau_c': tau_c, 'C_amp': float(np.abs(C_c)), 'C_phase': float(np.angle(C_c)),
-            'dC_amp': float(np.abs(dC)) if dC is not None else np.nan,
-            'dC_phase': float(np.angle(dC)) if dC is not None else np.nan}
 
-def leak_coef_table(keys, scans, labels):
-    """One row per scan that recorded a channel-A leak coefficient; phases unwrapped along the scan order."""
-    rows = [dict(Scan=lab, **scans[k].leak_A_coef) for k, lab in zip(keys, labels) if getattr(scans[k], 'leak_A_coef', None)]
-    df = pd.DataFrame(rows)
-    if not df.empty:
-        df['C_phase'] = np.unwrap(df['C_phase'].values)
-        ok = df['dC_phase'].notna().values
-        if ok.any():
-            df.loc[ok, 'dC_phase'] = np.unwrap(df.loc[ok, 'dC_phase'].values)
-    return df
 
-def plotly_leak_coef_trend(df, x, x_title):
-    methods = ", ".join(sorted(df['method'].unique()))
-    rel = " (relative to averaged profile)" if "Average" in methods else " (relative to A)"
-    fig = make_subplots(rows=2, cols=2, shared_xaxes=True,
-                        subplot_titles=("|C(τ_c)|" + rel, "arg C(τ_c) (rad)", "|dC/dτ| (per ps)", "arg dC/dτ (rad)"))
-    for (r, c), col in zip([(1, 1), (1, 2), (2, 1), (2, 2)], ['C_amp', 'C_phase', 'dC_amp', 'dC_phase']):
-        fig.add_trace(go.Scatter(x=x, y=df[col], mode='lines+markers', name=col, text=df['Scan'],
-                                 hovertemplate="%{text}<br>%{y:.4e}<extra></extra>"), row=r, col=c)
-    for c in (1, 2):
-        fig.update_xaxes(title_text=x_title, row=2, col=c)
-    fig.update_layout(title=f"Channel A leak coefficient per scan ({methods}); C at the fit-window centre τ_c",
-                      height=550, template="plotly_white", showlegend=False, margin=dict(l=0, r=0, t=70, b=0))
-    return fig
 
 def plotly_2x2_grid(scan, title, vmin_linear=None, vmax_linear=None, vmin_nl=None, vmax_nl=None):
     fig = make_subplots(rows=2, cols=2, subplot_titles=['AB', 'Nonlinear', 'A', 'B'], 
@@ -410,20 +377,22 @@ with tab1:
 
     with col_path:
         st.text_input("Active Directory", value=st.session_state.get('folder_path', ''), disabled=True)
+    if st.session_state.get('dropped_sets'):
+        with st.expander("Several file sets of the same scan were selected: one is used per scan"):
+            for kept, others in st.session_state.dropped_sets.items():
+                st.markdown(f"**{os.path.basename(kept)}** used; left out: " + ", ".join(os.path.basename(o) for o in others))
 
     if st.session_state.imported_bases:
         st.divider()
         st.subheader("2. Process All Data")
         if st.button("🚀 Process and Load All Data", type="primary", width="stretch"):
             folder_path = st.session_state.folder_path
-            calib_path = os.path.join(folder_path, "calibration.csv")
             config_path = os.path.join(folder_path, "analysis_config.json")
             
             # Default parameters
             defaults = {
-                'apply_calibration': True,
+                'zero_reference': 'AB max', 'time_convention': 'steady',
                 'fft_window_type': 'hann', 'fft_min_time': -6.0, 'fft_max_time': 6.0, 'fft_pad_p2': 1,
-                'leak_tau_min': 0.0, 'leak_tau_max': 5.0, 'leak_t_min': -7.0, 'leak_t_max': -1.0, 'leak_method': 'Fit',
                 'win_w_type': 'tukey', 'win_tukey_alpha': 0.5, 'win_min_time': -9.0, 'win_max_time': 10.0,
                 'win_flat_tau_start': -0.5, 'win_flat_tau_end': 1.5, 'win_min_tau': -1.5, 'win_max_tau': 2.5,
                 'win_sub_baseline': False, 'win_t_base_min': -2.0, 'win_t_base_max': -1.0,
@@ -451,83 +420,18 @@ with tab1:
             global_max_fft = 0.0
             progress = st.progress(0); status = st.empty()
             w_type_fft = ('tukey', 0.5) if cfg.get('fft_window_type') == 'tukey (alpha=0.5)' else cfg.get('fft_window_type', 'hann')
-            use_calib = cfg.get('apply_calibration', True) and os.path.exists(calib_path)
 
             for idx, base in enumerate(st.session_state.imported_bases):
                 T = extract_temperature(os.path.basename(base))
                 if T is None: T = float(idx)
                 status.text(f"Processing: {os.path.basename(base)} ({T} K)...")
                 try:
-                    scan = THzExp(base, calibration_file=calib_path if use_calib else None, shift_times=True, verbose=False)
+                    scan = load_thz2d_scan(base, config=cfg)
                     
-                    # 1. Channel Leakage Subtraction (Done first on raw scan.NL)
-                    current_no_bg = scan.NL.copy()
-                    # Subtraction Helpers
-                    def do_sub_A(input_bg):
-                        taumin, taumax = cfg.get('leak_tau_min', 0.0), cfg.get('leak_tau_max', 5.0)
-                        tmin, tmax = cfg.get('leak_t_min', -7.0), cfg.get('leak_t_max', -1.0)
-                        taus_scan = input_bg.columns[1:].astype(float)
-                        if cfg.get('leak_method', 'Fit') == 'Average':
-                            res, params = subtract_leak_NL(input_bg, taumin, taumax, tmin, tmax, tau_step=scan.tau_step,
-                                                           subpixel=bool(cfg.get('leak_avg_subpixel', True)),
-                                                           taper=cfg.get('leak_avg_taper', 'envelope'), A_df=scan.A,
-                                                           env_threshold=float(cfg.get('leak_avg_env_thr', 0.1)),
-                                                           tau_linear=bool(cfg.get('leak_tau_linear', False)),
-                                                           return_params=True)
-                            if params is not None:
-                                scan.leak_A_coef = leak_coef_record(params, taus_scan, taumin, taumax, 'Average')
-                            return res
-                        else:
-                            res, params = fit_leak_NL(input_bg, scan.A, taumin, taumax, tmin, tmax, tau_step=scan.tau_step,
-                                                      tau_linear=bool(cfg.get('leak_tau_linear', False)))
-                            scan.leak_A_coef = leak_coef_record(params, taus_scan, taumin, taumax, 'Fit')
-                            return res
-                    
-                    def do_sub_B(input_bg):
-                        from mcgillthz.twodim_analysis import subtract_still_leak_NL
-                        taumin_B, taumax_B = cfg.get('leak_tau_min_B', 0.0), cfg.get('leak_tau_max_B', 1.0)
-                        tmin_B, tmax_B = cfg.get('leak_t_min_B', -1.0), cfg.get('leak_t_max_B', 2.0)
-                        if cfg.get('leak_method_B', 'Average') == 'Average':
-                            return subtract_still_leak_NL(input_bg, taumin_B, taumax_B, tmin_B, tmax_B, tau_step=scan.tau_step)
-                        else:
-                            res, _ = fit_leak_NL(input_bg, scan.B, taumin_B, taumax_B, tmin_B, tmax_B, tau_step=scan.tau_step)
-                            return res
+                    # 1. No leak subtraction or calibration: the new acquisition program already did them
+                    scan.no_bg = scan.NL.copy()
 
-                    order = cfg.get('leak_sub_order', 'Channel A first')
-                    
-                    if order == "Channel A first":
-                        if cfg.get('apply_leak_A', True):
-                            current_no_bg = do_sub_A(current_no_bg)
-                        if cfg.get('apply_leak_B', False):
-                            current_no_bg = do_sub_B(current_no_bg)
-                            
-                    elif order == "Channel B first":
-                        if cfg.get('apply_leak_B', False):
-                            current_no_bg = do_sub_B(current_no_bg)
-                        if cfg.get('apply_leak_A', True):
-                            current_no_bg = do_sub_A(current_no_bg)
-                            
-                    elif order == "Simultaneous":
-                        leak_A_data = None
-                        leak_B_data = None
-                        if cfg.get('apply_leak_A', True):
-                            res_A = do_sub_A(scan.NL.copy())
-                            leak_A_data = scan.NL.drop(columns='time').values - res_A.drop(columns='time').values
-                        if cfg.get('apply_leak_B', False):
-                            res_B = do_sub_B(scan.NL.copy())
-                            leak_B_data = scan.NL.drop(columns='time').values - res_B.drop(columns='time').values
-                            
-                        current_data = scan.NL.drop(columns='time').values
-                        if leak_A_data is not None:
-                            current_data = current_data - leak_A_data
-                        if leak_B_data is not None:
-                            current_data = current_data - leak_B_data
-                        current_no_bg = pd.DataFrame(current_data, columns=scan.NL.columns[1:])
-                        current_no_bg.insert(0, 'time', scan.NL['time'].values)
-
-                    scan.no_bg = current_no_bg
-
-                    # 2. Individual FFTs (using leakage-subtracted scan.no_bg for NL)
+                    # 2. Individual FFTs
                     scan.fft_A, _ = do_fft_all_taus(scan.A, window=w_type_fft, min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
                     scan.fft_B, _ = do_fft_all_taus(scan.B, window=w_type_fft, min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
                     scan.fft_AB, _ = do_fft_all_taus(scan.AB, window=w_type_fft, min_time=cfg['fft_min_time'], max_time=cfg['fft_max_time'], pad_power2=cfg['fft_pad_p2'])
@@ -589,14 +493,6 @@ with tab1:
         fig = plotly_2x2_grid(scan_to_plot, title=f"Raw Data: {selected_raw_temp} K", vmin_linear=vmin_lin, vmax_linear=vmax_lin, vmin_nl=vmin_nl, vmax_nl=vmax_nl)
         st.plotly_chart(fig, width="stretch")
 
-        leak_keys = list(st.session_state.sorted_temps)
-        leak_df = leak_coef_table(leak_keys, st.session_state.temp_scans, [f"{k} K" for k in st.session_state.sorted_temps])
-        if not leak_df.empty:
-            st.subheader("Channel A leak coefficient vs scan")
-            leak_keys_x = [k for k in leak_keys if getattr(st.session_state.temp_scans[k], 'leak_A_coef', None)]
-            st.plotly_chart(plotly_leak_coef_trend(leak_df, leak_keys_x, "Temperature (K)"), width="stretch", key="tab1_leak_coef_trend")
-            st.dataframe(leak_df, width="stretch", hide_index=True)
-            st.download_button("💾 Save leak coefficients as CSV", leak_df.to_csv(index=False), "leak_A_coefficients.csv", "text/csv", key="tab1_leak_coef_csv")
 
 # ==========================================
 # TAB 2: Individual Temperature Viewer
@@ -871,17 +767,17 @@ with tab5:
         c_ref1, c_ref2 = st.columns([1, 4])
         with c_ref1:
             if st.button("📁 Add Reference(s)", width="stretch", key="add_ref_btn"):
-                ref_paths = select_multiple_files()
+                ref_paths = select_multiple_files(
+                    "Select Reference(s): 2D scan files (e.g. Ref_AB.csv) or saved blocks (.npz)",
+                    filetypes=(("2D scans or blocks", "*.csv *.npz"), ("CSV Files", "*.csv"), ("Saved blocks", "*.npz")))
                 if ref_paths:
-                    ref_bases = extract_basenames(ref_paths)
-                    for rb in ref_bases:
+                    # 2D scans: one file set per scan; blocks of the acquisition program (.npz): each file
+                    ref_bases, _ = pick_thz2d_sets(extract_thz2d_bases(ref_paths))
+                    ref_blocks = sorted(p for p in ref_paths if p.lower().endswith('.npz'))
+                    for rb in ref_bases + ref_blocks:
                         name = os.path.basename(rb)
                         try:
-                            # Check for calibration in reference folder
-                            ref_dir = os.path.dirname(rb)
-                            calib_ref = os.path.join(ref_dir, "calibration.csv")
-                            use_calib = st.session_state.config_loaded.get('apply_calibration', True) and os.path.exists(calib_ref)
-                            st.session_state.linear_refs[name] = THzExp(rb, calibration_file=calib_ref if use_calib else None, shift_times=True, verbose=False)
+                            st.session_state.linear_refs[name] = load_reference_scan(rb, config=st.session_state.config_loaded)
                         except Exception as e:
                             st.error(f"Error loading reference {name}: {e}")
                     st.rerun()

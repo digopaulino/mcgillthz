@@ -8,8 +8,8 @@ source "$LAUNCHER_DIR/_conda_env.sh"
 thz_activate || { thz_pause; exit 1; }
 
 cd "$LAUNCHER_DIR/../../GUIs" || exit 1
-echo "Starting 2D THz Analysis GUI (old LabVIEW data)..."
-streamlit run 2D_old/2DAnalysisGUI.py
+echo "Starting 2D THz Analysis GUI (legacy version, old LabVIEW data)..."
+streamlit run 2D_legacy/old_data/2DAnalysisGUI.py
 
 if [ $? -ne 0 ]; then
     echo ""

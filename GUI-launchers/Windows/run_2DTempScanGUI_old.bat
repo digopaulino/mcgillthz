@@ -3,14 +3,14 @@
 :: If that environment doesn't exist yet, double-click install_thz_env.bat
 :: (in the main mcgillthz folder) once first.
 setlocal
-title 2D THz Temperature Scan GUI (old LabVIEW data)
+title 2D THz Temperature Scan GUI (legacy version, old LabVIEW data)
 
 call "%~dp0_conda_env.bat" activate
 if errorlevel 1 goto :end_pause
 
 cd /d "%~dp0..\..\GUIs"
-echo Starting 2D THz Temperature Scan GUI (old LabVIEW data)...
-streamlit run 2D_old\2DTempScanGUI.py
+echo Starting 2D THz Temperature Scan GUI (legacy version, old LabVIEW data)...
+streamlit run 2D_legacy\old_data\2DTempScanGUI.py
 
 if errorlevel 1 (
     echo.

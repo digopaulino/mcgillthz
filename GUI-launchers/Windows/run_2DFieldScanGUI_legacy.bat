@@ -3,14 +3,14 @@
 :: If that environment doesn't exist yet, double-click install_thz_env.bat
 :: (in the main mcgillthz folder) once first.
 setlocal
-title 2D THz Field Scan GUI (new acquisition program)
+title 2D THz Field Scan GUI (legacy version, new acquisition program)
 
 call "%~dp0_conda_env.bat" activate
 if errorlevel 1 goto :end_pause
 
 cd /d "%~dp0..\..\GUIs"
-echo Starting 2D THz Field Scan GUI (new acquisition program)...
-streamlit run 2D_new\2DFieldScanGUI.py
+echo Starting 2D THz Field Scan GUI (legacy version, new acquisition program)...
+streamlit run 2D_legacy\new_data\2DFieldScanGUI.py
 
 if errorlevel 1 (
     echo.
